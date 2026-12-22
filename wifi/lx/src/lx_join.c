@@ -365,8 +365,7 @@ station_state(struct lx_radio *radio, enum ieee80211_sta_state from, enum ieee80
 static void
 bss_changed(struct lx_radio *radio, u64 what)
 {
-	/* ath12k reads vif->cfg.ps in link_info_changed, not vif_cfg_changed. */
-	const u64 of_interface = BSS_CHANGED_ASSOC | BSS_CHANGED_IDLE | BSS_CHANGED_ARP_FILTER | BSS_CHANGED_SSID;
+	const u64 of_interface = BSS_CHANGED_ASSOC | BSS_CHANGED_IDLE | BSS_CHANGED_PS | BSS_CHANGED_ARP_FILTER | BSS_CHANGED_SSID;
 
 	mutex_lock(&radio->wiphy->mtx);
 	if (radio->ops->bss_info_changed != NULL) {
@@ -393,8 +392,6 @@ station_leave(struct lx_radio *radio)
 	/* Drop the net link first: annibale_net_link_state(false) drains in-flight net_output TX before peer teardown. */
 	radio->joined = false;
 	radio->reached = IEEE80211_STA_NOTEXIST;
-	kfree(radio->awdl_proto);
-	radio->awdl_proto = NULL;
 	lx_os_net_link(0);
 	if (radio->sta != NULL && state >= IEEE80211_STA_AUTH) {
 		if (radio->answer != ANSWER_GONE) {
@@ -1067,7 +1064,6 @@ static struct annibale_sta_ops boundary = {
 	.state = boundary_state,
 	.channels = boundary_channels,
 	.powersave = boundary_powersave,
-	.awdl_listen = lx_awdl_listen,
 };
 
 /*
