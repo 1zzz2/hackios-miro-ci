@@ -99,3 +99,7 @@ __pycache__/
 # CI additions
 !/.github/
 !/xnu-src/
+
+# fetched deps and build outputs (not part of the repo)
+/xnu-deps/26/
+/xnu-src/xnu-12377.121.6/BUILD/

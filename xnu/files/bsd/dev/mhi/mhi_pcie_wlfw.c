@@ -44,6 +44,15 @@ mhi_pcie_wlfw(void)
 	    "(tools/mk-wlfw-ath12k.sh, then build again)\n");
 }
 
+/* No wlfw header: mhi_pcie_fw.c still references this, so provide an empty fallback. */
+unsigned
+mhi_pcie_fw_segments(struct mhi_fw_segment *out, unsigned max)
+{
+	(void)out;
+	(void)max;
+	return 0;
+}
+
 #else
 
 #define ANNIBALE_QMI_NO_KERNEL_CONNECT
