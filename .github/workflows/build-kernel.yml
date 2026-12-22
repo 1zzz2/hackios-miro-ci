@@ -1,0 +1,76 @@
+name: build-kernel
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  kernel:
+    runs-on: macos-26
+    timeout-minutes: 350
+    env:
+      # The K80 snapshot's headers predate the upstream wifi/lx AWDL changes; skip ath12k for now.
+      NO_WIFI: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 26.5
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.5.app
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Install build tools
+        run: |
+          brew install make unifdef
+          mkdir -p "$HOME/bin"
+          printf '#!/bin/sh\necho "$(sysctl -n hw.ncpu)"\n' > "$HOME/bin/nproc"
+          chmod +x "$HOME/bin/nproc"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Check tools
+        run: |
+          sw_vers
+          which gmake make unifdef nproc || true
+          gmake --version | head -1
+
+      - name: deps stage1
+        run: |
+          mkdir -p logs
+          set -o pipefail
+          bash xnu26/deps-macos.sh --stage1 2>&1 | tee logs/01-deps-stage1.log
+
+      - name: export headers
+        run: |
+          set -o pipefail
+          bash xnu26/build-macos.sh exporthdrs installhdrs 2>&1 | tee logs/02-exporthdrs.log
+
+      - name: deps stage2
+        run: |
+          set -o pipefail
+          bash xnu26/deps-macos.sh --stage2 2>&1 | tee logs/03-deps-stage2.log
+
+      - name: build kernel (no wifi)
+        run: |
+          set -o pipefail
+          bash xnu26/build-macos.sh 2>&1 | tee logs/04-build.log
+
+      - name: Collect outputs
+        if: always()
+        run: |
+          ls -la xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/ 2>/dev/null | head -40 || true
+          ls -la xnu-src/xnu-12377.121.6/BUILD/obj 2>/dev/null | head || true
+
+      - name: Upload kernel artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: miro-kernel-artifacts
+          path: |
+            xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.*
+            xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/kernel*
+            logs/*.log
+          if-no-files-found: warn
+          retention-days: 7
