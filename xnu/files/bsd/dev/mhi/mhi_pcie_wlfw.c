@@ -40,7 +40,6 @@
 void
 mhi_pcie_wlfw(void)
 {
-	win_base_print();
 	printf("pcie: step 9: not built in: ath12k's message descriptions were not there when this kernel was built "
 	    "(tools/mk-wlfw-ath12k.sh, then build again)\n");
 }
