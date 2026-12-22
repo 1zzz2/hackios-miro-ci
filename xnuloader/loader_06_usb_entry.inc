@@ -691,7 +691,7 @@ fb_command(char *cmd)
 			const char *var = cmd + 7;
 			if (fb_getvar_identity(var)) {   /* product, version, build-id, version-bootloader: one block */
 			} else if (str_eq(var, "max-download-size")) {
-				fb_reply("OKAY", (download_to_ramdisk || ramdisk_pending()) ? "0xffffffff" : "0x08000000");
+				fb_reply("OKAY", (download_to_ramdisk || ramdisk_pending()) ? "0xffffffff" : "0x03700000");
 			} else if (str_eq(var, "result")) {
 				fb_reply("OKAY", last_result);
 			} else if (str_eq(var, "boot-menu")) {   /* "active": result says idle, yet the menu boots on its own */
@@ -1172,8 +1172,7 @@ efi_main(efi_handle image, efi_system_table *st)
 	}
 
 	/* One-shot mode: run the kernel that came with the image. When iOS shut down or restarted, do
-	 * the same (a failed power-off ends in the fallback); else, with a computer on USB, fall back
-	 * to Fastboot. */
+	 * the same (a failed power-off ends in the fallback); else fall back to Fastboot. */
 	if (menu_choice == MENU_CHOICE_IOS && have_payload && !pi.usb_mode) {
 		kernel_return_intent = 0;
 		run_kernel(0, 0);
@@ -1187,15 +1186,6 @@ efi_main(efi_handle image, efi_system_table *st)
 			print("PSCI SYSTEM_OFF returned %d\n", (uint64_t)status);
 			set_result("poweroff-failed", (uint64_t)status, 0);
 		}
-		/* The Fastboot fallback is there for a computer to read the staged kernel log. Only a
-		 * cable that was in before the kernel started gives a working link: one plugged in while
-		 * iOS runs, or after it returns, is never enumerated. With no computer, nobody can reach
-		 * the fallback; restart into the boot menu instead of waiting out its two minutes. */
-		if (!usb_connected) {
-			print("boot fallback: no computer on USB: restarting\n");
-			reboot();
-		}
-		boot_fallback_stay = kernel_return_intent == LOADER_INTENT_GESTURE;
 		boot_fallback_enter();
 	}
 	if (USB != NULL || usb_start()) {

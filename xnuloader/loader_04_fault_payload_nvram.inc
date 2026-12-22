@@ -5,14 +5,11 @@
 
 /*
  * Explicit Fastboot residency feeds the watchdog while resources are idle and USB endpoints
- * remain usable, including with the cable unplugged. So does the fallback after a five-finger
- * return (boot_fallback_stay): only a person can make that gesture, and they restart the phone
- * themselves or from the computer. Other states retain the host-silence deadline. A running
- * kernel feeds it on its own (hv_wdt_pet), whatever the host does.
+ * remain usable, including with the cable unplugged. Other states retain the host-silence
+ * deadline. A running kernel feeds it on its own (hv_wdt_pet), whatever the host does.
  */
 #define HOST_SILENCE_SECONDS 180
 static uint64_t host_last_cmd;
-static int boot_fallback_stay;
 static int fastboot_idle_resident(void);
 
 #define VIRT_WDT_CONTROL   0x86000005u
@@ -51,7 +48,7 @@ wdt_pet(void)
 	if (running_live != NULL) {
 		host_last_cmd = READ_SYSREG(CNTVCT_EL0);
 	}
-	if (wdt_armed && (fastboot_idle_resident() || boot_fallback_stay ||
+	if (wdt_armed && (fastboot_idle_resident() ||
 	    READ_SYSREG(CNTVCT_EL0) - host_last_cmd < HOST_SILENCE_SECONDS * READ_SYSREG(CNTFRQ_EL0))) {
 		smc_call(VIRT_WDT_PET, 0, 0, NULL, NULL);
 	}
@@ -240,6 +237,20 @@ parse_payload(struct payload_info *pi, int verbose)
 
 	memset(pi, 0, sizeof(*pi));
 	pi->cmdline = "";
+	if (ph->magic != PAYLOAD_MAGIC) {
+		/* K80 persistent boot: BootShim publishes the payload appended after the UEFI FD at 0xA7400000 = magic, address, length. Copy a valid XNUP container into the loader reserved PAYLOAD_BASE window so the existing layout and kernel path applies. */
+		volatile uint64_t *handoff = (volatile uint64_t *)(uintptr_t)0xA7400000ULL;
+		if (handoff[0] == 0x4F52494DULL && handoff[1] != 0) {
+			struct payload_header *src = (struct payload_header *)(uintptr_t)handoff[1];
+			if (src->magic == PAYLOAD_MAGIC && src->size > 0 && src->size <= PAYLOAD_CONTAINER_MAX - sizeof(*src)) {
+				uint64_t total = sizeof(*src) + (uint64_t)src->size;
+				memcpy((void *)(uintptr_t)PAYLOAD_BASE, (const void *)(uintptr_t)handoff[1], total);
+				print("embedded payload at %x: %x bytes copied to %x\n", (uint64_t)handoff[1], total, (uint64_t)PAYLOAD_BASE);
+				payload_bytes = total;
+				ph = (struct payload_header *)PAYLOAD_BASE;
+			}
+		}
+	}
 	if (ph->magic != PAYLOAD_MAGIC) {
 		print("no payload at %x (magic %x)\n", PAYLOAD_BASE, (uint64_t)ph->magic);
 		return 0;

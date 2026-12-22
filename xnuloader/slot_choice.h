@@ -24,10 +24,14 @@ boot_image_is_loader(const uint8_t *head, uint64_t len)
 	}
 	uint32_t page = *(const uint32_t *)(head + 36);
 	uint32_t version = *(const uint32_t *)(head + 40);
-	if (version != 1 || page < 2048 || page + 2 > len) {
-		return 0;
-	}
-	return head[page] == 0x1f && head[page + 1] == 0x8b;
+	if (version == 1 && page >= 2048 && page + 2 <= len)
+		return head[page] == 0x1f && head[page + 1] == 0x8b;
+	/* K80 (miro): both slots use Android boot header v4. Stock Android carries an
+	 * uncompressed MZ kernel, while this loader persistent image has its
+	 * BootShim + UEFI FD + XNUP container gzip stream at offset 4096. */
+	if (version == 4 && len >= 4098)
+		return head[4096] == 0x1f && head[4097] == 0x8b;
+	return 0;
 }
 
 /*

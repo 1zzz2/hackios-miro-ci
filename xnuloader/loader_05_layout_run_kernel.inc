@@ -705,14 +705,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
 	}
-	const char *dropped = pi.cmdline;
-	for (; *dropped && n < BOOT_LINE_LENGTH - 1; dropped++) {
-		ba->commandLine[n++] = *dropped;
-	}
-	if (*dropped) {
-		/* mkpayload.py refuses a command line this long; one made some other way says so here */
-		print("cmdline: the kernel takes %d bytes; dropped the rest of the payload's: %s\n",
-		    (uint64_t)(BOOT_LINE_LENGTH - 1), dropped);
+	for (const char *c = pi.cmdline; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+		ba->commandLine[n++] = *c;
 	}
 	if (usb_run_requested) {
 		int own_autounlock = 0;
@@ -1133,8 +1127,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			if ((reason == 0 || reason == LOADER_RETURN_DEVICE_HELD) &&
 			    (loader_ctx[CTX_ELR] & ~0xffULL) == LOADER_INTENT_MAGIC) {
 				kernel_return_intent = loader_ctx[CTX_ELR] & 0xff;
-				print("iOS asked to %s\n", kernel_return_intent == LOADER_INTENT_POWEROFF ? "power off" :
-				    kernel_return_intent == LOADER_INTENT_GESTURE ? "wait here (five fingers on the screen)" : "restart");
+				print("iOS asked to %s\n", kernel_return_intent == LOADER_INTENT_POWEROFF ? "power off" : "restart");
 			}
 			set_result(kernel_resources_held ? "returned-held" : "returned", klog_len, 0);
 		}

@@ -1,7 +1,7 @@
 /* ------------------------------------------------------------------------ */
 /* Fixed conventions shared with the boot shim, the packer and the kernel   */
 
-#define PAYLOAD_BASE        0xEB700000ULL
+#define PAYLOAD_BASE        0xF0000000ULL
 #define PAYLOAD_MAGIC       0x50554E58u /* "XNUP" */
 
 struct payload_header { uint32_t magic; uint32_t size; };
@@ -36,8 +36,8 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
  * loader downloads or parses (8-byte header + declared body + 16-byte entry padding).
  * The shim, the packers and the host scripts are built against the same numbers.
  */
-#define PAYLOAD_RESERVE_SIZE 0x08100000ULL        /* R: [PAYLOAD_BASE, PAYLOAD_BASE + R) stays reserved in the UEFI memory map */
-#define PAYLOAD_CONTAINER_MAX 0x08000000ULL       /* C: largest downloaded or parsed container, header included */
+#define PAYLOAD_RESERVE_SIZE 0x03800000ULL        /* R: [PAYLOAD_BASE, PAYLOAD_BASE + R) stays reserved in the UEFI memory map */
+#define PAYLOAD_CONTAINER_MAX 0x03700000ULL       /* C: largest downloaded or parsed container, header included */
 #define PANIC_LOG_BASE      0xF3700000ULL         /* inside the reservation, right after the container bound; up to PAYLOAD_BASE + PAYLOAD_RESERVE_SIZE the RAM stays reserved */
 
 /* ------------------------------------------------------------------------ */
@@ -381,14 +381,12 @@ static int firmware_fault;              /* UEFI exception handler ran (set in ex
 /* Return stub x2; x3 identifies the device. Iris PAS9 uses code 9. */
 #define LOADER_RETURN_DEVICE_HELD 3
 
-/* Return stub x4 after reason 0 or 3: what iOS asked for when it ended the run, MAGIC with POWEROFF,
- * RESTART or GESTURE (five fingers held on the screen) in the low byte (the kernel's copy is in
- * osfmk/arm64/loader_return.c). Anything else there means nothing asked: older kernels leave their
- * TCR_EL1 in x4. */
+/* Return stub x4 after reason 0 or 3: what iOS asked for when it ended the run, MAGIC with POWEROFF
+ * or RESTART in the low byte (the kernel's copy is in osfmk/arm64/loader_return.c). Anything else
+ * there means nothing asked: older kernels leave their TCR_EL1 in x4. */
 #define LOADER_INTENT_MAGIC     0x52455455524E0000ULL   /* "RETURN" */
 #define LOADER_INTENT_POWEROFF  1
 #define LOADER_INTENT_RESTART   2
-#define LOADER_INTENT_GESTURE   3
 
 /* PSCI return codes as the SMC Calling Convention spells them out, the way TF-A defines
  * them in include/lib/psci/psci.h (PSCI_RET_*). tools/test-loader-lifecycle.py asserts

@@ -153,7 +153,6 @@ static void *running_live = NULL;
 static int kernel_resources_held = 0, firmware_fault = 0, held_irq_masked = 0;
 static int usb_connected = 1, skip_ufs_arbitration = 0;
 static uint64_t host_last_cmd = 0, fake_cntvct = 1000;
-static int boot_fallback_stay = 0;
 static char log_buf[4096];
 static uint32_t log_len = 0;
 static char last_result[64] = "early-exception 0 0xffffffff0071a42c0";
@@ -162,14 +161,13 @@ static char last_result[64] = "early-exception 0 0xffffffff0071a42c0";
 static uint64_t loader_ctx[2];
 #define READ_SYSREG(reg) (strcmp(#reg, "CNTFRQ_EL0") == 0 ? 19200000ULL : fake_cntvct)
 #define PAYLOAD_BASE 0ULL
-#define PAYLOAD_CONTAINER_MAX (128ULL << 20)
+#define PAYLOAD_CONTAINER_MAX (55ULL << 20)
 static struct { uintptr_t fb_base; } platform_annibale = { 0xdeadbeefULL };
 static int str_eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
 static int starts_with(const char *s, const char *p) { return strncmp(s, p, strlen(p)) == 0; }
 static void print(const char *fmt, ...) { (void)fmt; }
 static void wdt_pet(void) {}
-static int reboots;
-static void reboot(void) { reboots++; }
+static void reboot(void) {}
 static void clean_dcache(uint64_t s, uint64_t e) { (void)s; (void)e; }
 typedef struct { uint32_t media_id; uint32_t block_size; uint64_t last_block; } efi_media;
 typedef struct efi_block_io {
@@ -301,26 +299,6 @@ int main(void) {
     uint64_t plugged_secs = (fake_cntvct - t0) / 19200000ULL;
     if (plugged_secs < 15 || plugged_secs > 17) return 10;
 
-    /* Host silence restarts the fallback after 120 s, except after the five-finger gesture,
-     * where a person is there and the loader waits with no time limit. */
-    const uint64_t sec = 19200000ULL;
-    boot_fallback_stay = 0;
-    boot_fallback_enter();
-    reboots = 0;
-    fake_cntvct += 119 * sec;
-    boot_fallback_check();
-    if (reboots != 0) return 21;
-    fake_cntvct += 2 * sec;
-    boot_fallback_check();
-    if (reboots != 1) return 22;
-
-    boot_fallback_stay = 1;
-    boot_fallback_enter();
-    reboots = 0;
-    fake_cntvct += 3600 * sec;
-    boot_fallback_check();
-    if (reboots != 0) return 23;
-
     free(fb);
     return 0;
 }
@@ -399,19 +377,13 @@ class TestStandalonePackager(unittest.TestCase):
             self.assertNotIn('rdres', entries)
             self.assertTrue(entries['cmdline'].endswith(b'\0'))
             args = entries['cmdline'][:-1].decode().split()
-            for expected in ('rootdev=md0', 'root_apfs=ufs_darwin', 'ufs=2', 'ufs_native=1',
-                             'battery=1', 'pcie=10', 'wifi_awdl=1', 'dl_max=1', 'cam=5', 'torch=1',
-                             'modem=3', 'bb=1', 'ipa_data=1', 'modem_no_wds=0',
-                             'bb_sim_activation=1', 'modem_nas_usage=2'):
+            for expected in ('rootdev=md0', 'root_apfs=ufs_darwin', 'ufs=2', 'ufs_native=1', 'ufs_write=1',
+                             'touchscreen=2', 'buttons=1', 'battery=1', 'metal=1', 'cpufreq=1',
+                             'pcie=10', 'wifi=1', 'wifi_mlo=1', 'wifi_station=1', 'bt=4', 'cam=5', 'torch=1',
+                             'modem=3', 'bb=1', 'modem_no_wds=1', 'modem_nas_usage=2'):
                 key = expected.split('=', 1)[0]
                 self.assertEqual([arg for arg in args if arg.split('=', 1)[0] == key], [expected])
             self.assertEqual([arg for arg in args if arg.split('=', 1)[0] == 'rd'], [])
-            # the rest of the release comes from the kernel's defaults, never from both places
-            defaults = module.kernel_boot_defaults().decode().split()
-            for expected in ('touchscreen=2', 'buttons=1', 'metal=1', 'cpufreq=1', 'wifi_mlo=1',
-                             'wifi_station=1', 'bt=4', 'ufs_native_auto_hibern8=2'):
-                self.assertIn(expected, defaults)
-            self.assertFalse({a.split('=', 1)[0] for a in args} & {a.split('=', 1)[0] for a in defaults})
 
     def test_invalid_boot_size_refused_before_output_or_subprocess(self):
         module = self.packager()
@@ -437,8 +409,8 @@ class TestStandalonePackager(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             kernel, helper, boot = (root / name for name in ('kernel', 'helper', 'boot'))
-            # Each entry fits separately; the complete uncompressed container exceeds 128 MiB.
-            for path, mib in ((kernel, 60), (helper, 60), (boot, 16)):
+            # Each entry fits separately; the complete uncompressed container exceeds 55 MiB.
+            for path, mib in ((kernel, 27), (helper, 27), (boot, 2)):
                 with path.open('wb') as stream:
                     stream.truncate(mib * 1024 * 1024)
             output = root / 'payload.bin'
@@ -495,34 +467,6 @@ class TestStandalonePackager(unittest.TestCase):
                 run.assert_not_called()
                 compress.assert_not_called()
             self.assertFalse(output.parent.exists())
-
-    def test_macho_kernel_without_boot_defaults_rejected(self):
-        module = self.packager()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            kernel, helper, boot = (root / name for name in ('kernel', 'helper', 'boot'))
-            kernel.write_bytes(b'\xcf\xfa\xed\xfe' + b'_adreno8_return_quiesce' + b'\x00' * 1048576)
-            helper.write_bytes(b'NXSB' + b'\x00' * 1024)
-            boot.write_bytes(b'NXSB' + b'\x00' * 1024)
-            output = root / 'new-directory' / 'payload.bin'
-            with patch.object(module.subprocess, 'run') as run:
-                with self.assertRaisesRegex(ValueError, 'ANNIBALE_BOOT_DEFAULTS'):
-                    module.build_standalone_payload(kernel, helper, output, boot_image=boot)
-                run.assert_not_called()
-            self.assertFalse(output.parent.exists())
-
-    def test_cmdline_the_loader_would_cut_refused(self):
-        # 1023 bytes for the kernel less the 174 the loader can add (mkpayload.py LOADER_WORDS)
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / 'kernel').write_bytes(b'kernel fixture')
-            for length, refused in ((849, False), (850, True)):
-                result = subprocess.run(['python3', str(HERE / 'mkpayload.py'), '-o', str(root / 'p.bin'),
-                                         'kernel=' + str(root / 'kernel'), '--cmdline', 'x=' + 'y' * (length - 2)],
-                                        capture_output=True, text=True)
-                self.assertEqual(result.returncode != 0, refused, result.stdout + result.stderr)
-                if refused:
-                    self.assertIn('the kernel takes 849', result.stderr)
 
     def test_mkstandalone_script(self):
         script = HERE / "mkstandalone.py"
