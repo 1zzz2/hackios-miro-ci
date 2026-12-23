@@ -703,7 +703,6 @@ static AnnibaleGPU * gGPUService;
 bool
 AnnibaleGPUStart(void)
 {
-	return false;	/* miro: no Adreno 830 service on this phone */
 	if (gGPUService != NULL) {
 		return (gGPUService->getState() & (kIOServiceRegisteredState | kIOServiceInactiveState)) == kIOServiceRegisteredState;
 	}

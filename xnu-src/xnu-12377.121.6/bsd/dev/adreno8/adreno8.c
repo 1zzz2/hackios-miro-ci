@@ -369,9 +369,6 @@ adreno8_step_secure_exit(void)
 void
 adreno8_init(void)
 {
-	/* miro: this stepper drives the Adreno 830; skip it on the 750 */
-	adreno8_init_done = true;
-	return;
 	static bool (*const each[])(void) = {
 		adreno8_step_outside, adreno8_step_gpucc, adreno8_step_cx_power, adreno8_step_cx_awake, adreno8_step_clocks,
 		adreno8_step_first_words, adreno8_step_gmu_memory, adreno8_step_smmu_read, adreno8_step_gmu_space, adreno8_step_firmware,

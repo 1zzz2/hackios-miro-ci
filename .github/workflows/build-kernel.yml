@@ -3,7 +3,7 @@ name: build-kernel
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, gpu-on]
 
 jobs:
   kernel:
