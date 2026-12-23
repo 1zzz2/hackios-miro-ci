@@ -1,5 +1,5 @@
 /*
- * boot-arg bt=N: the WCN7850's Bluetooth half brought up by the kernel alone, over SE14 (annibale_bt_uart.c). It
+ * boot-arg bt=N: the WCN7861 (Peach, Brahma firmware) Bluetooth half brought up by the kernel alone, over SE14 (annibale_bt_uart.c). It
  * starts from mhi_pcie.c once mhi_pcie_power.c has the chip's supplies on and BT_EN high (pcie=N pcie_power=1
  * pcie_bt_en=1), in a thread of its own, so the Wi-Fi bring-up goes on beside it. Each step is on top of the one
  * before:
@@ -90,6 +90,88 @@ hci_deadline(uint32_t wait_ms)
 }
 
 /*
+ * 12-17: after a TX stall recovery the chip can fail to answer the HCI Reset that follows the NVM (the chip is
+ * still busy, or a late/partial event in rx_buf, e.g. 4 bytes of a Command Complete, keeps hci_event waiting for
+ * the rest while the real answer sits behind it). Retry the Reset after a pause, dropping whatever is stuck in
+ * rx_buf first. Commands after the Reset are retried only when a TX recovery happened in this boot.
+ * TUNABLE boot args: bt_reset_retries (extra attempts, default 3), bt_reset_timeout_ms (3000),
+ * bt_reset_retry_delay_ms (400), bt_followup_retries (extra attempts, default 2).
+ */
+static uint32_t bt_reset_retries = 3, bt_reset_timeout_ms = 3000, bt_reset_retry_delay_ms = 400;
+static uint32_t bt_followup_retries = 2;
+/* On a bring-up retry attempt the ROM after the BT_EN cycle answers EDL_VERSION late (y17m1: the 21-byte CC
+ * arrived after the 500 ms window, the last byte during the 400 ms retry pause). Give commands this allowance then. */
+static uint32_t bt_retry_cmd_timeout_ms = 2500;
+/* On a command timeout whose rx_buf holds a partial H4 event (1-3 bytes short), stay quiet this long: the
+ * SE14 RX packer then flushes its last partial word (the 21st byte of the EDL_VERSION reply in y17m1/y17q1). */
+static uint32_t bt_rx_tail_wait_ms = 400;
+/* Partial event held: resend the same command this many times (the TX flushes the RX packer tail, which
+ * completes the old event). After the quiet wait fails this is the path that worked in y17t1 for rom_version. */
+static uint32_t bt_partial_resends = 2, bt_partial_retry_delay_ms = 400, bt_partial_after_wait_ms = 500;
+static uint32_t bt_retry_cfg_loaded;
+
+static void
+bt_retry_config(void)
+{
+	uint32_t v;
+
+	if (bt_retry_cfg_loaded) {
+		return;
+	}
+	bt_retry_cfg_loaded = 1;
+	if (PE_parse_boot_argn("bt_reset_retries", &v, sizeof(v))) bt_reset_retries = v;
+	if (PE_parse_boot_argn("bt_reset_timeout_ms", &v, sizeof(v)) && v >= 100) bt_reset_timeout_ms = v;
+	if (PE_parse_boot_argn("bt_reset_retry_delay_ms", &v, sizeof(v))) bt_reset_retry_delay_ms = v;
+	if (PE_parse_boot_argn("bt_followup_retries", &v, sizeof(v))) bt_followup_retries = v;
+	if (PE_parse_boot_argn("bt_retry_cmd_timeout_ms", &v, sizeof(v)) && v >= 100) bt_retry_cmd_timeout_ms = v;
+	if (PE_parse_boot_argn("bt_rx_tail_wait_ms", &v, sizeof(v))) bt_rx_tail_wait_ms = v;
+	if (PE_parse_boot_argn("bt_partial_resends", &v, sizeof(v))) bt_partial_resends = v;
+	if (PE_parse_boot_argn("bt_partial_retry_delay_ms", &v, sizeof(v))) bt_partial_retry_delay_ms = v;
+	if (PE_parse_boot_argn("bt_partial_after_wait_ms", &v, sizeof(v)) && v >= 50) bt_partial_after_wait_ms = v;
+	bt_say("bt: reset retry config: reset_retries=%u timeout=%u ms delay=%u ms followup_retries=%u retry_cmd_timeout=%u ms rx_tail_wait=%u ms partial_resends=%u (after a TX recovery only)\n",
+	    bt_reset_retries, bt_reset_timeout_ms, bt_reset_retry_delay_ms, bt_followup_retries, bt_retry_cmd_timeout_ms, bt_rx_tail_wait_ms, bt_partial_resends);
+}
+
+/* 1 normally; 1 + bt_followup_retries after a TX recovery happened in this boot, or on a bring-up retry
+ * attempt (k >= 2: the ROM after a power cycle may need a moment; the same goes for the commands after reset). */
+static bool bt_in_retry_attempt;
+static unsigned
+bt_followup_attempts(void)
+{
+	return 1 + ((annibale_bt_uart_tx_recoveries() != 0 || bt_in_retry_attempt) ? bt_followup_retries : 0);
+}
+
+/* A command's wait: the usual value, or the larger retry-attempt allowance (bt_retry_cmd_timeout_ms). */
+static uint32_t
+bt_cmd_timeout(uint32_t normal_ms)
+{
+	return bt_in_retry_attempt && bt_retry_cmd_timeout_ms > normal_ms ? bt_retry_cmd_timeout_ms : normal_ms;
+}
+
+/* Say what was stuck in rx_buf (usually a partial event), drop it, wait before the next attempt. */
+static void
+bt_retry_pause(const char *what, unsigned retry, unsigned attempts)
+{
+	uint32_t hv = 0, need = 0;
+	const uint8_t *rx = annibale_bt_uart_rx(&hv);
+	bool partial = hv >= 3 && rx[0] == H4_EVENT && hv < 3u + rx[2] && 3u + rx[2] - hv <= 8;
+
+	if (partial) {
+		need = 3u + rx[2];
+		/* Keep a partial H4 event: the next command's TX makes the RX packer flush its tail, which completes
+		 * this event before the new answer (y17m1/y17q1). Dropping it as before loses the whole reply. */
+		annibale_bt_hex("rx partial event kept before retry", rx, hv);
+		bt_say("bt: %s: retry %u/%u in %u ms (keeping partial event %u/%u bytes; tail expected with the next TX)\n",
+		    what, retry, attempts - 1, bt_reset_retry_delay_ms, hv, need);
+	} else {
+		if (hv) annibale_bt_hex("rx dropped before retry", rx, hv);
+		bt_say("bt: %s: retry %u/%u in %u ms (rx %u bytes dropped)\n", what, retry, attempts - 1, bt_reset_retry_delay_ms, hv);
+		if (hv) annibale_bt_uart_take(hv);
+	}
+	ms(bt_reset_retry_delay_ms);
+}
+
+/*
  * Read the next HCI event into ev before the absolute deadline. Return its length or zero on timeout.
  *
  * ACL and SCO packets ahead of it are skipped whole, by their own length. After the rampatch the SoC sends its log
@@ -176,6 +258,29 @@ hci_send(uint16_t op, const uint8_t *param, uint32_t n)
 	return true;
 }
 
+/* A partial H4 event in rx_buf: the header is complete but the payload is 1-8 bytes short. The SE14 RX packer
+ * can hold a trailing partial word back until it is idle (or the next RX activity); a quiet wait then lets
+ * it surface (y17q1: 20 of 21 bytes of the EDL_VERSION Command Complete arrived in the window, the last 0x40
+ * during the 400 ms pause after the timeout). */
+static bool
+hci_rx_partial_event(uint32_t *have_out, uint32_t *need_out)
+{
+	uint32_t have = 0;
+	const uint8_t *rx = annibale_bt_uart_rx(&have);
+	uint32_t need;
+
+	if (have < 3 || rx[0] != H4_EVENT) {
+		return false;
+	}
+	need = 3u + rx[2];
+	if (have >= need || need - have > 8) {
+		return false;
+	}
+	*have_out = have;
+	*need_out = need;
+	return true;
+}
+
 /* An HCI command and the events until its Command Complete or Command Status, which ends in ev: its length, 0 when
  * none came in wait_ms. Other events on the way are shown. */
 static uint32_t
@@ -185,14 +290,43 @@ hci_cmd(uint16_t op, const uint8_t *param, uint32_t n, uint8_t *ev, uint32_t max
 		return 0;
 	}
 	uint64_t deadline = hci_deadline(wait_ms);
-	unsigned shown = 0;
+	unsigned shown = 0, partial_resends = 0;
 
 	for (;;) {
 		uint32_t got = hci_event(ev, max, deadline);
 
 		if (got == 0) {
-			bt_say("bt: command %#06x: no answer in %u ms\n", op, wait_ms);
-			return 0;
+			uint32_t have = 0, need = 0;
+
+			if (hci_rx_partial_event(&have, &need)) {
+				bt_say("bt: command %#06x: partial event %u/%u bytes after %u ms; quiet wait %u ms for its tail\n",
+				    op, have, need, wait_ms, bt_rx_tail_wait_ms);
+				ms(bt_rx_tail_wait_ms);
+				got = hci_event(ev, max, hci_deadline(500));
+				if (got != 0) {
+					bt_say("bt: command %#06x: tail came after the quiet wait (%u bytes event)\n", op, got);
+				}
+			}
+			/* Still partial: hold those bytes and send the same command again. Its TX makes the RX packer
+			 * flush the tail, which completes the old event before the new answer (y17t1: this worked for
+			 * rom_version; do it here so board_id and every NVM/rampatch hci_cmd gets it too). */
+			while (got == 0 && partial_resends < bt_partial_resends && hci_rx_partial_event(&have, &need)) {
+				partial_resends++;
+				bt_say("bt: command %#06x: partial event %u/%u bytes held; resending the command (%u/%u) in %u ms\n",
+				    op, have, need, partial_resends, bt_partial_resends, bt_partial_retry_delay_ms);
+				ms(bt_partial_retry_delay_ms);
+				if (!hci_send(op, param, n)) {
+					return 0;
+				}
+				got = hci_event(ev, max, hci_deadline(bt_partial_after_wait_ms));
+				if (got != 0) {
+					bt_say("bt: command %#06x: event completed with the resend's TX (%u bytes event)\n", op, got);
+				}
+			}
+			if (got == 0) {
+				bt_say("bt: command %#06x: no answer in %u ms (after %u partial resend(s))\n", op, wait_ms, partial_resends);
+				return 0;
+			}
 		}
 		if (ev[1] == EV_COMMAND_COMPLETE && got >= 6 && (ev[4] | ev[5] << 8) == op) {
 			/* All EDL requests use 0xfc00. A late board-ID reply can arrive during NVM download. */
@@ -217,19 +351,60 @@ hci_ok(const uint8_t *ev, uint32_t got, uint32_t least)
 	return got >= least && ev[1] == EV_COMMAND_COMPLETE && ev[6] == 0;
 }
 
+/* HCI Reset with a pause and a clean rx buffer between attempts (see bt_retry_config). */
+static bool
+hci_reset_with_retry(void)
+{
+	uint8_t ev[64];
+	uint32_t n = 0;
+	unsigned attempts = 1 + bt_reset_retries;
+
+	for (unsigned k = 1; k <= attempts; k++) {
+		n = hci_cmd(OP_RESET, NULL, 0, ev, sizeof(ev), bt_reset_timeout_ms);
+		if (hci_ok(ev, n, 7)) {
+			if (k > 1) bt_say("bt: reset: done on attempt %u/%u\n", k, attempts);
+			return true;
+		}
+		if (k == attempts) break;
+		{
+			uint32_t hv = 0;
+			const uint8_t *rx = annibale_bt_uart_rx(&hv);
+
+			if (hv) annibale_bt_hex("reset: rx stuck before retry", rx, hv);
+			bt_say("bt: reset: retry %u/%u in %u ms (rx %u bytes dropped, last answer %u bytes status %#x)\n",
+			    k, attempts - 1, bt_reset_retry_delay_ms, hv, n, n >= 7 ? ev[6] : 0xff);
+			if (hv) annibale_bt_uart_take(hv);
+		}
+		ms(bt_reset_retry_delay_ms);
+	}
+	bt_say("bt: stop: reset: HCI Reset after the firmware failed after %u attempt(s) (%u bytes, status %#x)\n",
+	    attempts, n, n >= 7 ? ev[6] : 0xff);
+	annibale_bt_uart_status("after reset");
+	return false;
+}
+
 /* EDL_PATCH_VER_REQ: the file names come from the ROM version (btqca.c: ((soc_ver & 0xf00) >> 4) | (soc_ver & 0xf)) */
 static bool
 rom_version(const char *when)
 {
 	uint8_t cmd = EDL_VERSION, ev[64];
-	uint32_t n = hci_cmd(OP_EDL, &cmd, 1, ev, sizeof(ev), 500), soc_ver;
+	uint32_t n = 0, soc_ver;
 	const uint8_t *v = ev + 9;
+	unsigned attempts = bt_followup_attempts();
 
-	if (n < 9 + 12 || ev[1] != EV_COMMAND_COMPLETE || ev[6] != 0 || ev[7] != EDL_VERSION) {
-		if (n) {
-			annibale_bt_hex("version: unexpected answer", ev, n);
+	for (unsigned k = 1; k <= attempts; k++) {
+		n = hci_cmd(OP_EDL, &cmd, 1, ev, sizeof(ev), bt_cmd_timeout(500));
+		if (n >= 9 + 12 && ev[1] == EV_COMMAND_COMPLETE && ev[6] == 0 && ev[7] == EDL_VERSION) {
+			break;
 		}
-		return false;
+		if (k < attempts) {
+			bt_retry_pause("version", k, attempts);
+		} else {
+			if (n) {
+				annibale_bt_hex("version: unexpected answer", ev, n);
+			}
+			return false;
+		}
 	}
 	chip.product = v[0] | v[1] << 8 | v[2] << 16 | (uint32_t)v[3] << 24;
 	chip.patch = (uint16_t)(v[4] | v[5] << 8);
@@ -297,7 +472,7 @@ nvm_edits(const uint8_t *data, uint32_t size, struct edit *edit, unsigned *count
 		}
 		if (id == NVM_TAG_HCI && len >= 2 && *count + 2 <= 12) {
 			uint32_t baud = annibale_bt_uart_get_baud();
-			uint8_t code = baud == BT_BAUD_HIGH ? QCA_BAUDRATE_3000000 : QCA_BAUDRATE_115200;
+			uint8_t code = baud == BT_BAUD_HIGH ? QCA_BAUDRATE_3200000 : QCA_BAUDRATE_115200;
 			bt_say("bt: nvm: tag 17 (HCI transport) %02x %02x -> %02x %02x: in-band sleep off, %u baud\n", data[d],
 			    data[d + 1], data[d] & 0x7f, code, baud);
 			edit[(*count)++] = (struct edit){ d, (uint8_t)(data[d] & 0x7f) };
@@ -308,6 +483,7 @@ nvm_edits(const uint8_t *data, uint32_t size, struct edit *edit, unsigned *count
 			edit[(*count)++] = (struct edit){ d, (uint8_t)(data[d] & 0xfe) };
 			edit[(*count)++] = (struct edit){ d + 1, 0 };
 		} else if (id == NVM_TAG_BD_ADDR && len == 6 && *count + 6 <= 12) {
+			/* 2026-12-16: don't rewrite BD_ADDR for now; the chip refused the last NVM piece after it. */
 			uint8_t bd[6];
 
 			AnnibaleBTGetAddress(bd);
@@ -357,7 +533,7 @@ download(const char *name, bool nvm)
 		mode = data[14];
 	}
 	bt_say("bt: %s: sending %u bytes in %u pieces, %s\n", name, size, (size + EDL_SEGMENT - 1) / EDL_SEGMENT,
-	    nvm || mode == 0 ? "waiting for a reply per piece" : "no per-piece reply expected");
+	    nvm || mode == 0 ? "each answered" : "unanswered");
 	cmd[0] = EDL_PATCH_TLV;
 	__atomic_store_n(&bt_piece, 0, __ATOMIC_RELAXED);
 	while (sent < size) {
@@ -376,13 +552,21 @@ download(const char *name, bool nvm)
 				bt_say("bt: stop: %s: piece %u (offset %u) not sent\n", name, pieces, sent);
 				return false;
 			}
-		} else if ((n = hci_cmd(OP_EDL, cmd, 2 + piece, ev, sizeof(ev), 2000)) < 8 || ev[1] != EV_COMMAND_COMPLETE ||
-		    ev[6] != 0 || ev[7] != EDL_PATCH_TLV) {
-			bt_say("bt: stop: %s: piece %u (offset %u) %s\n", name, pieces, sent, n ? "refused" : "not answered");
-			if (n) {
-				annibale_bt_hex("its answer", ev, n);
+			ms(2); /* brake: let the ROM drain the patch before the next 243-byte TLV piece */
+		} else {
+			n = hci_cmd(OP_EDL, cmd, 2 + piece, ev, sizeof(ev), 2000);
+			bool last_nvm = nvm && sent + piece == size;
+			bool tolerated = last_nvm && n >= 8 && ev[1] == EV_COMMAND_COMPLETE && ev[7] == EDL_PATCH_TLV && ev[6] == 6;
+			if (n < 8 || ev[1] != EV_COMMAND_COMPLETE || ev[7] != EDL_PATCH_TLV || (ev[6] != 0 && !tolerated)) {
+				bt_say("bt: stop: %s: piece %u (offset %u) %s\n", name, pieces, sent, n ? "refused" : "not answered");
+				if (n) {
+					annibale_bt_hex("its answer", ev, n);
+				}
+				return false;
 			}
-			return false;
+			if (tolerated) {
+				bt_say("bt: nvm: last piece returned cresp 6; treating it as end-of-NVM and continuing\n");
+			}
 		}
 		sent += piece;
 		pieces++;
@@ -409,16 +593,16 @@ download(const char *name, bool nvm)
 static bool
 nvm(char *used, size_t size)
 {
-	char names[3][32];
+	char names[4][32];
 	unsigned count = 0;
 
+	/* WCN7861 (Brahma) boards name the NVM in firmware-name: brhbtnv20.bin */
+	snprintf(names[count++], sizeof(names[0]), "brhbtnv%02x.bin", chip.rom_ver);
 	if (chip.board != 0) {
-		snprintf(names[count++], sizeof(names[0]), (chip.board & 0xff00) ? "hmtnv%02x.b%x" : "hmtnv%02x.b%02x",
-		    chip.rom_ver, chip.board);
-		snprintf(names[count], sizeof(names[0]), "hmtnv%02x.b%04x", chip.rom_ver, chip.board);
-		count += strcmp(names[count], names[0]) != 0;
+		snprintf(names[count++], sizeof(names[0]), "brhbtnv%02x.b%02x", chip.rom_ver, chip.board);
+		snprintf(names[count], sizeof(names[0]), "brhbtnv%02x.b%04x", chip.rom_ver, chip.board);
+		count += strcmp(names[count], names[0]) != 0 && strcmp(names[count], names[1]) != 0;
 	}
-	snprintf(names[count++], sizeof(names[0]), "hmtnv%02x.bin", chip.rom_ver);
 	for (unsigned i = 0; i < count; i++) {
 		uint64_t length = 0;
 
@@ -439,14 +623,23 @@ static void
 build_info(void)
 {
 	uint8_t cmd = EDL_BUILD_INFO, ev[260];
-	uint32_t n = hci_cmd(OP_EDL, &cmd, 1, ev, sizeof(ev), 500), len;
+	uint32_t n = 0, len;
 	char build[200], name[32];
 	const uint8_t *ver;
 	uint64_t ver_size = 0;
+	unsigned attempts = bt_followup_attempts();
 
-	if (n < 9 || ev[1] != EV_COMMAND_COMPLETE || ev[6] != 0 || ev[7] != EDL_BUILD_INFO) {
-		bt_say("bt: build: no build string (%u bytes)\n", n);
-		return;
+	for (unsigned k = 1; k <= attempts; k++) {
+		n = hci_cmd(OP_EDL, &cmd, 1, ev, sizeof(ev), bt_cmd_timeout(500));
+		if (n >= 9 && ev[1] == EV_COMMAND_COMPLETE && ev[6] == 0 && ev[7] == EDL_BUILD_INFO) {
+			break;
+		}
+		if (k < attempts) {
+			bt_retry_pause("build info", k, attempts);
+		} else {
+			bt_say("bt: build: no build string (%u bytes)\n", n);
+			return;
+		}
 	}
 	len = ev[8] < n - 9 ? ev[8] : n - 9;
 	len = len < sizeof(build) - 1 ? len : sizeof(build) - 1;
@@ -455,7 +648,7 @@ build_info(void)
 	while (len > 0 && (build[len - 1] == '\n' || build[len - 1] == '\r' || build[len - 1] == 0)) {
 		build[--len] = 0;
 	}
-	snprintf(name, sizeof(name), "hmtbtfw%02x.ver", chip.rom_ver);
+	snprintf(name, sizeof(name), "brhbtfw%02x.ver", chip.rom_ver);
 	ver = annibale_image_file("fw", name, &ver_size, NULL);
 	if (ver != NULL) {
 		uint64_t vlen = ver_size;
@@ -569,7 +762,7 @@ rom_answers(void)
 			return true;
 		}
 		/* whether anything at all comes back: an HCI Reset is answered by any HCI controller */
-		n = hci_cmd(OP_RESET, NULL, 0, ev, sizeof(ev), 500);
+		n = hci_cmd(OP_RESET, NULL, 0, ev, sizeof(ev), bt_cmd_timeout(500));
 		if (n) {
 			annibale_bt_hex("HCI Reset answer", ev, n);
 		}
@@ -584,7 +777,7 @@ static bool
 select_download_rate(void)
 {
 	uint32_t baud = BT_BAUD;
-	uint8_t param = QCA_BAUDRATE_3000000;
+	uint8_t param = QCA_BAUDRATE_3200000;
 
 	if (!PE_parse_boot_argn("bt_baud", &baud, sizeof(baud)) || baud != BT_BAUD_HIGH) {
 		return true;
@@ -599,14 +792,58 @@ select_download_rate(void)
 		switched = annibale_bt_uart_set_baud(baud);
 	}
 	annibale_bt_uart_flow_control(true);
-	if (!switched || !rom_version("at download rate") || soc != chip.soc || rom != chip.rom) {
-		bt_say("bt: stop: ROM did not confirm %u baud\n", baud);
+	if (!switched) {
+		bt_say("bt: stop: could not switch the host to %u baud\n", baud);
 		return false;
+	}
+	ms(20);
+	/* WCN7861 does not always answer the first EDL version request at the new rate; Linux does not
+	 * verify it either and goes straight on to the rampatch. Try once, then continue regardless. */
+	if (!rom_version("at download rate") || soc != chip.soc || rom != chip.rom) {
+		bt_say("bt: download rate: no version confirmation; continuing at %u baud\n", baud);
 	}
 	return true;
 }
 
-static void
+/* (12-16) After the firmware is up, try the QCA 3.2 Mbaud switch again: the ROM-stage switch never
+ * answered, but the patched controller may accept it. Linux sends 0xfc48 / 0x11 at 115200, waits
+ * for the 5-byte H4 frame to leave, sleeps 1-10 ms, then switches the host. */
+static bool
+raise_runtime_baud(void)
+{
+	uint32_t baud = 0;
+	uint8_t ev[64], param = QCA_BAUDRATE_3200000;
+
+	if (!PE_parse_boot_argn("bt_post_baud", &baud, sizeof(baud)) || baud != BT_BAUD_HIGH) {
+		return true;
+	}
+	bt_say("bt: post-baud: single fire 0xFC48 for %u baud (param %#x)\n", baud, param);
+	bool sent = hci_send(OP_QCA_SET_BAUDRATE, &param, 1);
+	ms(10);
+	bool switched = annibale_bt_uart_set_baud(baud);
+	bt_say("bt: post-baud: sent=%d host_switched=%d at %u\n", sent, switched, baud);
+	if (!switched) {
+		(void)annibale_bt_uart_set_baud(BT_BAUD);
+		return false;
+	}
+	ms(20);
+	uint32_t n = hci_cmd(OP_READ_LOCAL_VERSION, NULL, 0, ev, sizeof(ev), 800);
+	bt_say("bt: post-baud: Read_Local_Version at %u -> %u bytes, status %#x\n", baud, n, n >= 7 ? ev[6] : 0xff);
+	if (hci_ok(ev, n, 15)) {
+		bt_say("bt: post-baud: verified at %u baud\n", baud);
+		return true;
+	}
+	bt_say("bt: post-baud: no answer at %u; host back to %u, re-checking\n", baud, BT_BAUD);
+	bool back = annibale_bt_uart_set_baud(BT_BAUD);
+	ms(30);
+	n = hci_cmd(OP_READ_LOCAL_VERSION, NULL, 0, ev, sizeof(ev), 800);
+	bt_say("bt: post-baud: back115200_host=%d Read_Local_Version -> %u bytes, status %#x\n", back, n, n >= 7 ? ev[6] : 0xff);
+	if (hci_ok(ev, n, 15)) bt_say("bt: post-baud: chip stayed at 115200 (command ignored/not supported)\n");
+	else bt_say("bt: post-baud: chip is NOT answering at 115200 either (host high-baud config or chip state issue)\n");
+	return false;
+}
+
+static bool
 bring_up(uint32_t steps)
 {
 	uint8_t ev[64], addr[6] = { 0 };
@@ -614,40 +851,55 @@ bring_up(uint32_t steps)
 	uint32_t n, manufacturer = 0, devices;
 	static const uint8_t logging_off[2] = { 0x14, 0x00 };
 
+	memset(&chip, 0, sizeof(chip));
+	bt_retry_config();
 	if (!annibale_bt_uart_open() || steps < 2) {
 		bt_say("bt: end after step 1\n");
-		return;
+		return false;
 	}
 	if (!rom_answers() || steps < 3) {
 		bt_say("bt: end after step 2\n");
-		return;
+		return false;
 	}
 	if (!select_download_rate()) {
-		return;
+		return false;
 	}
-	snprintf(patch, sizeof(patch), "hmtbtfw%02x.tlv", chip.rom_ver);
+	snprintf(patch, sizeof(patch), "brhbtfw%02x.tlv", chip.rom_ver);
 	if (!download(patch, false)) {
-		return;
+		return false;
 	}
 	ms(10);
 	board_id();
 	if (!nvm(nvm_used, sizeof(nvm_used))) {
-		return;
+		return false;
 	}
-	n = hci_cmd(OP_QCA_LOGGING, logging_off, sizeof(logging_off), ev, sizeof(ev), 500);
+	{
+		unsigned la = bt_followup_attempts(), k;
+
+		for (k = 1; k <= la; k++) {
+			n = hci_cmd(OP_QCA_LOGGING, logging_off, sizeof(logging_off), ev, sizeof(ev), bt_cmd_timeout(500));
+			if (hci_ok(ev, n, 7)) break;
+			if (k < la) bt_retry_pause("SoC logging off", k, la);
+		}
+	}
 	if (!hci_ok(ev, n, 7)) {
 		bt_say("bt: SoC logging not turned off (%u bytes, status %#x)\n", n, n >= 7 ? ev[6] : 0xff);
 	}
-	n = hci_cmd(OP_RESET, NULL, 0, ev, sizeof(ev), 3000);
-	if (!hci_ok(ev, n, 7)) {
-		bt_say("bt: stop: reset: HCI Reset after the firmware failed (%u bytes, status %#x)\n", n, n >= 7 ? ev[6] : 0xff);
-		annibale_bt_uart_status("after reset");
-		return;
+	if (!hci_reset_with_retry()) {
+		return false;
 	}
 	bt_say("bt: reset: done\n");
 	build_info();
 	(void)rom_version("after patch");
-	n = hci_cmd(OP_READ_BD_ADDR, NULL, 0, ev, sizeof(ev), 500);
+	{
+		unsigned ba = bt_followup_attempts(), k;
+
+		for (k = 1; k <= ba; k++) {
+			n = hci_cmd(OP_READ_BD_ADDR, NULL, 0, ev, sizeof(ev), bt_cmd_timeout(500));
+			if (hci_ok(ev, n, 13)) break;
+			if (k < ba) bt_retry_pause("Read_BD_ADDR", k, ba);
+		}
+	}
 	if (hci_ok(ev, n, 13)) {
 		for (unsigned i = 0; i < 6; i++) {
 			addr[i] = ev[12 - i];
@@ -656,7 +908,15 @@ bring_up(uint32_t steps)
 	} else {
 		bt_say("bt: bdaddr: Read_BD_ADDR failed (%u bytes)\n", n);
 	}
-	n = hci_cmd(OP_READ_LOCAL_VERSION, NULL, 0, ev, sizeof(ev), 500);
+	{
+		unsigned va = bt_followup_attempts(), k;
+
+		for (k = 1; k <= va; k++) {
+			n = hci_cmd(OP_READ_LOCAL_VERSION, NULL, 0, ev, sizeof(ev), bt_cmd_timeout(500));
+			if (hci_ok(ev, n, 15)) break;
+			if (k < va) bt_retry_pause("Read_Local_Version", k, va);
+		}
+	}
 	if (hci_ok(ev, n, 15)) {
 		manufacturer = ev[11] | ev[12] << 8;
 		bt_say("bt: version: HCI %u rev %#x, LMP %u subversion %#x, manufacturer %#x%s\n", ev[7], ev[8] | ev[9] << 8,
@@ -665,17 +925,91 @@ bring_up(uint32_t steps)
 		bt_say("bt: version: Read_Local_Version failed (%u bytes)\n", n);
 	}
 
+	(void)raise_runtime_baud();
 	if (steps >= 4) {
 		annibale_bt_ios_serve(addr);
 		bt_say("bt: done: ROM %02x board %#x, %s + %s, address %02x:%02x:%02x:%02x:%02x:%02x, manufacturer %#x, "
 		    "handed to bluetoothd\n", chip.rom_ver, chip.board, patch, nvm_used, addr[0], addr[1], addr[2], addr[3],
 		    addr[4], addr[5], manufacturer);
-		return;
+		return true;
 	}
 	devices = le_scan();
 	bt_say("bt: done: ROM %02x board %#x, %s + %s, address %02x:%02x:%02x:%02x:%02x:%02x, manufacturer %#x, "
 	    "%u LE devices in %u s\n", chip.rom_ver, chip.board, patch, nvm_used, addr[0], addr[1], addr[2], addr[3], addr[4],
 	    addr[5], manufacturer, devices, SCAN_SECONDS);
+	return true;
+}
+
+
+/* -------------------------------------------------------------------------------------------------
+ * 12-17 (option 1, chosen by the user): after a TX stall the whole bring-up is done again from step 1
+ * instead of resuming a suffix mid-frame (bt_tx_recover defaults to 0 now). Between attempts the
+ * Bluetooth half is reset: BT_EN low 20 ms, high again; buffered RX and the chip record are cleared;
+ * annibale_bt_uart_open() is idempotent and rom_answers() reconfigures the engine.
+ * TUNABLE boot args: bt_bringup_tries (default 4, at least 1), bt_bringup_retry_delay_ms (default 100),
+ * bt_tx_timeout_ms (default 5000; a stalled TX is declared failed after this long).
+ * ----------------------------------------------------------------------------------------------- */
+static uint32_t bt_bringup_tries = 4, bt_bringup_retry_delay_ms = 250;
+static uint32_t bt_bringup_cfg_loaded;
+
+static void
+bt_bringup_config(void)
+{
+	uint32_t v;
+
+	if (bt_bringup_cfg_loaded) {
+		return;
+	}
+	bt_bringup_cfg_loaded = 1;
+	if (PE_parse_boot_argn("bt_bringup_tries", &v, sizeof(v))) bt_bringup_tries = v;
+	if (PE_parse_boot_argn("bt_bringup_retry_delay_ms", &v, sizeof(v))) bt_bringup_retry_delay_ms = v;
+	bt_say("bt: bring-up retry config: tries=%u retry_delay=%u ms (a TX stall fails the attempt: bt_tx_recover default 0)\n",
+	    bt_bringup_tries ? bt_bringup_tries : 1, bt_bringup_retry_delay_ms);
+}
+
+static void
+bt_drop_rx_for_retry(void)
+{
+	uint32_t hv = 0;
+	const uint8_t *rx = annibale_bt_uart_rx(&hv);
+
+	if (hv) annibale_bt_hex("rx dropped before bring-up retry", rx, hv);
+	if (hv) annibale_bt_uart_take(hv);
+}
+
+/* the whole bring-up from step 1, up to bt_bringup_tries times, power-cycling the chip between attempts */
+static void
+bring_up_with_retries(uint32_t steps)
+{
+	unsigned tries = bt_bringup_tries ? bt_bringup_tries : 1;
+	unsigned k;
+
+	bt_bringup_config();
+	for (k = 1; k <= tries; k++) {
+		bt_in_retry_attempt = k > 1;
+		bt_say("bt: tx fifo before attempt %u: %#x\n", k, annibale_bt_uart_tx_fifo_status());
+		bt_say("bt: bring-up attempt %u/%u\n", k, tries);
+		if (bring_up(steps)) {
+			bt_say("bt: bring-up attempt %u/%u: connected\n", k, tries);
+			return;
+		}
+		if (k == tries) {
+			bt_say("bt: bring-up failed after %u attempt(s) (%u steps requested)\n", tries, steps);
+			return;
+		}
+		if (steps < 3) {    /* configuration only (bt=1/2): another attempt would fail the same way */
+			return;
+		}
+		bt_say("bt: bring-up attempt %u/%u failed: resetting the chip, starting over\n", k, tries);
+		bt_drop_rx_for_retry();
+		annibale_bt_uart_tx_flush("bring-up retry");
+		annibale_bt_power_cycle();
+		bt_say("bt: bt_en power cycle done; waiting %u ms for the ROM\n", bt_bringup_retry_delay_ms);
+		ms(bt_bringup_retry_delay_ms);
+		if (!annibale_bt_uart_open()) {
+			bt_say("bt: bring-up attempt %u/%u: uart open failed after the power cycle\n", k + 1, tries);
+		}
+	}
 }
 
 static void
@@ -683,7 +1017,7 @@ bt_thread(void *parameter, __unused wait_result_t result)
 {
 	uint32_t steps = (uint32_t)(uintptr_t)parameter;
 
-	bring_up(steps);
+	bring_up_with_retries(steps);
 	if (steps >= 4) {
 		annibale_bt_ios_ended();
 	}

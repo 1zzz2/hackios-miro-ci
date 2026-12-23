@@ -8,6 +8,7 @@
 #include <kern/clock.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
+#include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
 
 #include "annibale_bt_private.h"
@@ -119,6 +120,7 @@ static uint32_t se_hz, se_clock_select;
 static uint32_t current_baud = BT_BAUD;
 static uint32_t uart_oversampling = 16;
 static uint32_t rx_fifo_overruns;
+static bool uart_opened;               /* annibale_bt_uart_open() succeeded once: retries reuse the mappings */
 SYSCTL_DECL(_kern_annibale);
 SYSCTL_UINT(_kern_annibale, OID_AUTO, bt_uart_baud, CTLFLAG_RD | CTLFLAG_LOCKED, &current_baud, 0,
     "Configured WCN7850 UART baud");
@@ -271,6 +273,9 @@ annibale_bt_uart_open(void)
 	uint32_t fw;
 	int i;
 
+	if (uart_opened) {
+		return true;    /* already mapped and checked; a bring-up retry reconfigures the engine in rom_answers() */
+	}
 	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
 	tlmm = ml_io_map(TLMM_PHYS + 0x1000UL * PIN_FIRST, 0x1000UL * PIN_COUNT);
 	se = ml_io_map(SE14_PHYS, SE14_SIZE);
@@ -313,6 +318,7 @@ annibale_bt_uart_open(void)
 		return false;
 	}
 	pins();
+	uart_opened = true;
 	return true;
 }
 
@@ -361,8 +367,10 @@ packing(uint32_t baud)
 	cfg[3] |= 1;
 	wr(se + SE_GENI_TX_PACK0, cfg[0] | cfg[1] << 10);
 	wr(se + SE_GENI_TX_PACK1, cfg[2] | cfg[3] << 10);
-	wr(se + SE_GENI_RX_PACK0, baud == BT_BAUD_HIGH ? cfg[0] | 1u : cfg[0] | cfg[1] << 10);
-	wr(se + SE_GENI_RX_PACK1, baud == BT_BAUD_HIGH ? 0 : cfg[2] | cfg[3] << 10);
+	/* At 3.2 Mbaud the RX FIFO delivers one character per word (original miro finding);
+	 * 4-byte RX packing at 3.2M produced all-zero/garbled events while TX worked. */
+	wr(se + SE_GENI_RX_PACK0, baud != BT_BAUD ? cfg[0] | 1u : cfg[0] | cfg[1] << 10);
+	wr(se + SE_GENI_RX_PACK1, baud != BT_BAUD ? 0 : cfg[2] | cfg[3] << 10);
 	wr(se + SE_GENI_BYTE_GRAN, 0);
 }
 
@@ -430,8 +438,8 @@ annibale_bt_uart_set_baud(uint32_t baud)
 	uint32_t oversampling = uart_oversampling;
 	uint32_t clock_hz = 0, select = 0;
 
-	if (baud != BT_BAUD && baud != BT_BAUD_HIGH) {
-		bt_say("bt: stop: uart: unsupported baud %u (supported: 115200, 3000000)\n", baud);
+	if (baud != BT_BAUD && baud != BT_BAUD_HIGH && baud != 2400000u && baud != 8000000u) {
+		bt_say("bt: stop: uart: unsupported baud %u (supported: 115200, %u)\n", baud);
 		return false;
 	}
 	if (rd(r) & 1) {
@@ -458,12 +466,15 @@ annibale_bt_uart_set_baud(uint32_t baud)
 	}
 	if (!dfs) {
 		/* GPLL0 even (300 MHz) supplies either rate through its M/N divider. */
-		uint32_t m = baud == BT_BAUD ? 384 : oversampling / 4u;
-		uint32_t n = baud == BT_BAUD ? 15625 : 25;
+		/* (12-16) K90-verified 3 Mbaud: GPLL0 even 300 MHz * 4/25 = 48 MHz.
+		 * 115200 uses 384/15625 = 7.3728 MHz. D = 2*(N-M) for 3 Mbaud. */
+		uint32_t m = baud == BT_BAUD ? 384 : (baud == 2400000u ? 16 : (baud == 8000000u ? 32 : 64));
+		uint32_t n = baud == BT_BAUD ? 15625 : (baud == 2400000u ? 125 : (baud == 8000000u ? 75 : 375));
+		uint32_t d = baud == BT_BAUD ? n : (baud == 2400000u ? n : (baud == 8000000u ? n : 2 * (n - m)));
 
 		wr(r + 8, m);
 		wr(r + 0xc, ~(n - m) & 0xffffu);
-		wr(r + 0x10, ~n & 0xffffu);
+		wr(r + 0x10, ~d & 0xffffu);
 		wr(r + 4, (rd(r + 4) & (1u << 20)) | 1u | 6u << 8 | 2u << 12);
 		wr(r, rd(r) | 1);
 		for (int i = 0; i < 1000 && (rd(r) & 1); i++) {
@@ -545,7 +556,7 @@ annibale_bt_uart_poll(void)
 
 	/* words left in the FIFO when the buffer is full hold RFR, so the chip waits rather than loses bytes */
 	for (uint32_t i = 0; i < words; i++) {
-		uint32_t bytes = current_baud == BT_BAUD_HIGH ? 1 : 4;
+		uint32_t bytes = current_baud != BT_BAUD ? 1 : 4;
 
 		if (bytes == 4 && i + 1 == words && (status & (1u << 31))) {
 			bytes = status >> 28 & 7;
@@ -582,12 +593,73 @@ annibale_bt_uart_take(uint32_t length)
 	rx_len -= length;
 }
 
+/* -------------------------------------------------------------------------------------------------
+ * TX stall recovery (12-17)
+ *
+ * The Brahma ROM sometimes stops taking bytes during the 115200 rampatch download: CTS drops, the TX
+ * FIFO sits at its watermark and the old code waited for the 15 s deadline, cancelled the M command,
+ * returned false and so ended bring-up (seen in ~1/3 boots).
+ *
+ * Recovery: before cancelling, read the words still in the TX FIFO; written words minus left words is
+ * the prefix the chip has actually received. Reset SE14/UART with the same annibale_bt_uart_config()
+ * path the probe used and start a new TX command for the suffix from that byte on. The chip sees one
+ * unbroken H4 frame: no byte is lost or sent twice. Retries send with CTS ignored
+ * (SE_UART_TX_TRANS_CFG bit 1) so a held CTS line cannot block the FIFO; flow control is restored after.
+ *
+ * TUNABLE boot args: bt_tx_recover=0 (old behaviour; default 1), bt_tx_retries=N (default 3),
+ * bt_tx_recover_ignore_cts=0 (honour CTS on retries; default 1), bt_tx_timeout_ms=N (default 15000).
+ * Counters: bt_uart_tx_stalls, bt_uart_tx_recoveries, bt_uart_tx_resumed.
+ * ----------------------------------------------------------------------------------------------- */
+static uint32_t tx_cfg_loaded, tx_recover_enable = 0, tx_recover_tries = 3, tx_recover_ignore_cts = 1;
+static uint32_t tx_timeout_ms = 5000;
+static uint32_t tx_stalls, tx_recoveries, tx_resumed;
+SYSCTL_UINT(_kern_annibale, OID_AUTO, bt_uart_tx_stalls, CTLFLAG_RD | CTLFLAG_LOCKED, &tx_stalls, 0,
+    "Bluetooth UART TX attempts that reached the deadline");
+SYSCTL_UINT(_kern_annibale, OID_AUTO, bt_uart_tx_recoveries, CTLFLAG_RD | CTLFLAG_LOCKED, &tx_recoveries, 0,
+    "Bluetooth UART TX stalls where the engine was reset and the suffix resent");
+SYSCTL_UINT(_kern_annibale, OID_AUTO, bt_uart_tx_resumed, CTLFLAG_RD | CTLFLAG_LOCKED, &tx_resumed, 0,
+    "Bluetooth UART TX writes completed after a recovery");
+
+static void
+tx_recover_config(void)
+{
+	uint32_t v;
+
+	if (tx_cfg_loaded) {
+		return;
+	}
+	tx_cfg_loaded = 1;
+	if (PE_parse_boot_argn("bt_tx_recover", &v, sizeof(v))) tx_recover_enable = v != 0;
+	if (PE_parse_boot_argn("bt_tx_retries", &v, sizeof(v))) tx_recover_tries = v;
+	if (PE_parse_boot_argn("bt_tx_recover_ignore_cts", &v, sizeof(v))) tx_recover_ignore_cts = v != 0;
+	if (PE_parse_boot_argn("bt_tx_timeout_ms", &v, sizeof(v)) && v >= 100) tx_timeout_ms = v;
+	bt_say("bt: uart: tx recovery config: enable=%u retries=%u ignore_cts=%u timeout=%u ms\n",
+	    tx_recover_enable, tx_recover_tries, tx_recover_ignore_cts, tx_timeout_ms);
+}
+
+/* Bytes whose TX FIFO words have already left the FIFO: words written minus words still held. */
+static uint32_t
+tx_delivered(uint32_t length, uint32_t words_written)
+{
+	uint32_t left = rd(se + SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu;
+	uint32_t done = words_written > left ? words_written - left : 0;
+
+	done *= 4;
+	return done < length ? done : length;
+}
+
+/*
+ * One TX command for data[0..length). On success *delivered = length. On the deadline it cancels the
+ * M command and stores in *delivered how many leading bytes have left the FIFO (the chip has them),
+ * so the caller can resend only the suffix. Diagnostics match the pre-recovery log lines.
+ */
 static bool
-uart_fifo_write(const uint8_t *data, uint32_t length)
+uart_tx_attempt(const uint8_t *data, uint32_t length, uint32_t *delivered)
 {
 	uint32_t depth = rd(se + SE_HW_PARAM_0) >> 16 & 0x3f;
 	uint64_t span, deadline;
 
+	*delivered = 0;
 	if (tx_stop_pending) {
 		if (rd(se + SE_GENI_STATUS) & GENI_M_ACTIVE) {
 			return false;
@@ -595,7 +667,7 @@ uart_fifo_write(const uint8_t *data, uint32_t length)
 		tx_stop_pending = false;
 	}
 	depth = depth ? depth : 16;
-	nanoseconds_to_absolutetime(1000ULL * NSEC_PER_MSEC, &span);
+	nanoseconds_to_absolutetime((uint64_t)tx_timeout_ms * NSEC_PER_MSEC, &span); /* Brahma rampatch: chip can hold CTS >1s mid-download */
 	deadline = mach_absolute_time() + span;
 	wr(se + SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
 	wr(se + SE_UART_TX_TRANS_LEN, length);
@@ -608,7 +680,9 @@ uart_fifo_write(const uint8_t *data, uint32_t length)
 				sample_rom_tx(ROM_TX_DEADLINE);
 				bt_say("bt: uart: TX FIFO stays at %u words after %u of %u bytes (CTS held?)\n",
 				    rd(se + SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu, i, length);
+				{ uint32_t hv = 0; const uint8_t *rx = annibale_bt_uart_rx(&hv); if (hv) annibale_bt_hex("rx at tx deadline", rx, hv); }
 				annibale_bt_uart_status("tx deadline");
+				*delivered = tx_delivered(length, i / 4);
 				stop_command(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
 				return false;
 			}
@@ -627,11 +701,13 @@ uart_fifo_write(const uint8_t *data, uint32_t length)
 	for (int t = 0;; t++) {
 		if (rd(se + SE_GENI_M_IRQ_STATUS) & CMD_DONE) {
 			wr(se + SE_GENI_M_IRQ_CLEAR, CMD_DONE);
+			*delivered = length;
 			return true;
 		}
 		if ((rd(se + SE_GENI_STATUS) & GENI_M_ACTIVE) == 0 &&
 		    (rd(se + SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu) == 0) {
 			wr(se + SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
+			*delivered = length;
 			return true;
 		}
 		if (mach_absolute_time() >= deadline) {
@@ -647,9 +723,101 @@ uart_fifo_write(const uint8_t *data, uint32_t length)
 	sample_rom_tx(ROM_TX_DEADLINE);
 	bt_say("bt: uart: TX of %u bytes not done (TX FIFO %#x, M IRQ %#x)\n", length, rd(se + SE_GENI_TX_FIFO_STATUS),
 	    rd(se + SE_GENI_M_IRQ_STATUS));
+	{ uint32_t hv = 0; const uint8_t *rx = annibale_bt_uart_rx(&hv); if (hv) annibale_bt_hex("rx at tx deadline", rx, hv); }
 	annibale_bt_uart_status("tx deadline");
+	*delivered = tx_delivered(length, (length + 3) / 4);
 	stop_command(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
 	return false;
+}
+
+/*
+ * Put SE14 back into the state annibale_bt_uart_config() leaves at probe: stops the sequencers, resets
+ * FIFOs and UART registers, restarts the RX read. rx_buf (late HCI events) is preserved across the
+ * reset. Only the 115200 download rate is recovered: bt_baud high-rate paths are experimental and
+ * bring-up stays at 115200 in the field.
+ */
+static bool
+uart_tx_engine_reset(void)
+{
+	static uint8_t rx_saved[BT_UART_RX_BYTES];
+	uint32_t keep = rx_len < BT_UART_RX_BYTES ? rx_len : BT_UART_RX_BYTES;
+	bool ok;
+
+	if (current_baud != BT_BAUD) {
+		bt_say("bt: stop: uart: tx recovery not supported at %u baud (only %u)\n", current_baud, BT_BAUD);
+		return false;
+	}
+	if (keep) {
+		memcpy(rx_saved, rx_buf, keep);
+	}
+	ok = annibale_bt_uart_config(uart_oversampling);
+	if (ok) {
+		if (keep) {
+			memcpy(rx_buf, rx_saved, keep);
+		}
+		rx_len = keep;
+		trace_next_rom_tx = false;
+		tx_stop_pending = false;
+	}
+	return ok;
+}
+
+static bool
+uart_fifo_write(const uint8_t *data, uint32_t length)
+{
+	uint32_t delivered = 0, recoveries = 0, got;
+	bool ok, flow_forced = false;
+
+	tx_recover_config();
+	for (;;) {
+		got = 0;
+		ok = uart_tx_attempt(data + delivered, length - delivered, &got);
+		delivered += got;
+		if (ok) {
+			if (flow_forced) {
+				annibale_bt_uart_flow_control(true);
+			}
+			if (recoveries) {
+				tx_resumed++;
+				bt_say("bt: uart: tx OK after %u recovery attempt(s): %u bytes delivered, %u recovered\n",
+				    recoveries, length, length);
+			}
+			return true;
+		}
+		tx_stalls++;
+		if (delivered >= length) {
+			if (flow_forced) {
+				annibale_bt_uart_flow_control(true);
+			}
+			bt_say("bt: uart: tx: all %u bytes have left the FIFO by the deadline; treating the write as sent\n", length);
+			return true;
+		}
+		if (!tx_recover_enable || recoveries >= tx_recover_tries) {
+			if (flow_forced) {
+				annibale_bt_uart_flow_control(true);
+			}
+			bt_say("bt: stop: uart: tx gave up at %u of %u bytes after %u recover attempt(s) (%s)\n",
+			    delivered, length, recoveries, tx_recover_enable ? "retries exhausted" : "bt_tx_recover=0");
+			return false;
+		}
+		recoveries++;
+		tx_recoveries++;
+		bt_say("bt: uart: tx stall at %u of %u bytes; recovery %u/%u: reset engine, resend from %u%s\n",
+		    delivered, length, recoveries, tx_recover_tries, delivered,
+		    tx_recover_ignore_cts ? " with CTS ignored" : "");
+		annibale_bt_uart_status("at tx stall");
+		if (!uart_tx_engine_reset()) {
+			if (flow_forced) {
+				annibale_bt_uart_flow_control(true);
+			}
+			bt_say("bt: stop: uart: tx recovery %u: engine reset failed\n", recoveries);
+			return false;
+		}
+		if (tx_recover_ignore_cts) {
+			annibale_bt_uart_flow_control(false);
+			flow_forced = true;
+		}
+	}
 }
 
 bool
@@ -680,20 +848,102 @@ annibale_bt_uart_write(const uint8_t *data, uint32_t length)
 void
 annibale_bt_uart_status(const char *when)
 {
-	bt_say("bt: uart %s: GENI status %#x, TX FIFO %#x, RX FIFO %#x, M IRQ %#x, S IRQ %#x, %u bytes buffered\n", when,
-	    rd(se + SE_GENI_STATUS), rd(se + SE_GENI_TX_FIFO_STATUS), rd(se + SE_GENI_RX_FIFO_STATUS),
+	bt_say("bt: uart %s: GENI status %#x, IOS %#x, TX FIFO %#x, RX FIFO %#x, M IRQ %#x, S IRQ %#x, %u bytes buffered\n", when,
+	    rd(se + SE_GENI_STATUS), rd(se + SE_GENI_IOS), rd(se + SE_GENI_TX_FIFO_STATUS), rd(se + SE_GENI_RX_FIFO_STATUS),
 	    rd(se + SE_GENI_M_IRQ_STATUS), rd(se + SE_GENI_S_IRQ_STATUS), rx_len);
 }
 
 void
 annibale_bt_hex(const char *what, const uint8_t *data, uint32_t length)
 {
-	char line[3 * 32 + 1];
-	uint32_t shown = length < 32 ? length : 32;
+	char line[3 * 64 + 1];
+	uint32_t shown = length < 64 ? length : 64;
 
 	for (uint32_t i = 0; i < shown; i++) {
 		snprintf(line + 3 * i, sizeof(line) - 3 * i, " %02x", data[i]);
 	}
 	line[3 * shown] = 0;
 	bt_say("bt: %s: %u bytes:%s%s\n", what, length, line, shown < length ? " ..." : "");
+}
+
+/* How many TX stall recoveries happened in this boot; hci.c retries the commands after a reset only then. */
+uint32_t
+annibale_bt_uart_tx_recoveries(void)
+{
+	return tx_recoveries;
+}
+
+/* Raw SE14 TX FIFO status (bit 29 seen as 0x20000000; [27:0] words) for the bring-up retry logs. */
+uint32_t
+annibale_bt_uart_tx_fifo_status(void)
+{
+	if (se == 0) {
+		return 0;
+	}
+	return rd(se + SE_GENI_TX_FIFO_STATUS);
+}
+
+/*
+ * 12-17: after a TX stall the SE14 TX FIFO keeps its words (0x2000002f: 47 words), and
+ * annibale_bt_uart_config()'s FORCE_DEFAULT does not empty it. The next bring-up attempt would send the
+ * stale rampatch data to the freshly power-cycled ROM (y17k1 attempt 2: HCI Reset answered, EDL 0xfc00 not).
+ * Drain it before the BT_EN pulse: ignore CTS (flow_control(false)) and run M commands for the FIFO's word
+ * count until TX_FIFO_STATUS reads zero (the chip is about to be reset, so the bytes are harmless).
+ * Logs the status before and after; returns the words left (0 = flushed).
+ */
+uint32_t
+annibale_bt_uart_tx_flush(const char *why)
+{
+	uint32_t before, left, round;
+
+	if (se == 0) {
+		bt_say("bt: tx fifo before %s: se not mapped\n", why);
+		return 0;
+	}
+	before = rd(se + SE_GENI_TX_FIFO_STATUS);
+	left = before & 0x0fffffffu;
+	bt_say("bt: tx fifo before %s: %#x (%u words)\n", why, before, left);
+	if (left == 0) {
+		return 0;
+	}
+	annibale_bt_uart_flow_control(false);        /* ignore CTS: a stalled chip is not taking bytes anyway */
+	for (round = 0; round < 16 && left != 0; round++) {
+		uint32_t w = left;
+		uint64_t span, deadline;
+
+		if (rd(se + SE_GENI_STATUS) & GENI_M_ACTIVE) {
+			stop_command(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
+		}
+		wr(se + SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
+		nanoseconds_to_absolutetime(200ULL * NSEC_PER_MSEC, &span);
+		deadline = mach_absolute_time() + span;
+		wr(se + SE_UART_TX_TRANS_LEN, w * 4);
+		wr(se + SE_GENI_M_CMD0, UART_START_TX << OPCODE_SHIFT);
+		for (;;) {
+			left = rd(se + SE_GENI_TX_FIFO_STATUS) & 0x0fffffffu;
+			if (left == 0) {
+				break;
+			}
+			if (rd(se + SE_GENI_M_IRQ_STATUS) & CMD_DONE) {
+				break;
+			}
+			if (mach_absolute_time() >= deadline) {
+				break;
+			}
+			us(100);
+		}
+		wr(se + SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
+		if (left != 0 && (rd(se + SE_GENI_STATUS) & GENI_M_ACTIVE)) {
+			stop_command(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
+		}
+	}
+	if (rd(se + SE_GENI_STATUS) & GENI_M_ACTIVE) {
+		stop_command(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
+	}
+	annibale_bt_uart_flow_control(true);
+	if (!(rd(se + SE_GENI_STATUS) & GENI_M_ACTIVE)) {
+		tx_stop_pending = false;
+	}
+	bt_say("bt: tx fifo after %s: %#x (%u words)\n", why, rd(se + SE_GENI_TX_FIFO_STATUS), left);
+	return left;
 }

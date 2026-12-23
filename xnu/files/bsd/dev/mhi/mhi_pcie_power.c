@@ -759,3 +759,12 @@ mhi_pcie_power_up(const struct mhi_pcie_windows *windows)
 	}
 	return true;
 }
+
+/* annibale_bt_hci.c's bring-up retry: BT_EN low 20 ms, then high, so the BT half is back in its ROM. */
+void
+annibale_bt_power_cycle(void)
+{
+	pmic_gpio(&bt_en_pin_low, true);
+	delay_for_interval(20, NSEC_PER_MSEC);
+	pmic_gpio(&bt_en_pin, true);
+}
