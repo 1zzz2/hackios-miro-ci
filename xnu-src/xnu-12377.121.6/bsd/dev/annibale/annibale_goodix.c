@@ -697,7 +697,7 @@ annibale_goodix_init(void)
 	uint32_t enabled = 0;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("touchscreen", &enabled, sizeof(enabled)) || !enabled) {
+	if (!PE_parse_boot_argn("touchscreen", &enabled, sizeof(enabled)) || !enabled || enabled == 3) {
 		return;
 	}
 	PE_parse_boot_argn("touch_hv_steps", &touch_steps, sizeof(touch_steps));

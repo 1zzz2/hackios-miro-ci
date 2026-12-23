@@ -113,6 +113,7 @@ bsd/dev/annibale/annibale_input.c		standard
 bsd/dev/annibale/annibale_threads.c	standard
 bsd/dev/annibale/annibale_virtio_input.c	standard
 bsd/dev/annibale/annibale_goodix.c	standard
+bsd/dev/annibale/annibale_fts.c	standard
 bsd/dev/annibale/annibale_battery_state.c	standard
 bsd/dev/annibale/annibale_ufs.c	standard
 bsd/dev/annibale/annibale_ufshc.c	standard
