@@ -449,6 +449,14 @@ geni_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 
 static unsigned bitbang_in, bitbang_out;        /* set before every use, from the pins of this phone */
 
+/*
+ * The bit-banged loop below runs a dozen thousand times a frame, so it writes the pin registers
+ * through these pointers, not through the helpers: each helper call reloads the TLMM base and
+ * repeats the same arithmetic, and on an uncached mapping that call per bit is what made one frame
+ * of the capacitance map 11 ms. The read path is the one that matters (1504 bytes a frame).
+ */
+static volatile uint32_t *bitbang_clk_io, *bitbang_out_io, *bitbang_in_io;
+
 static void
 bitbang_init(void)
 {
@@ -456,23 +464,51 @@ bitbang_init(void)
 	gpio_output(PIN_CLK, false, PULL_NONE, 6);
 	gpio_output(bitbang_out, false, PULL_NONE, 6);
 	gpio_configure(bitbang_in, 0, PULL_NONE, 2, false);
+	bitbang_clk_io = (volatile uint32_t *)(GPIO_IO(PIN_CLK));
+	bitbang_out_io = (volatile uint32_t *)(GPIO_IO(bitbang_out));
+	bitbang_in_io = (volatile uint32_t *)(GPIO_IO(bitbang_in));
 }
 
 static bool
 bitbang_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 {
-	gpio_set(PIN_CS, false);
-	for (uint32_t i = 0; i < length; i++) {
-		uint8_t out = tx ? tx[i] : 0, in = 0;
+	volatile uint32_t *clk = bitbang_clk_io, *out = bitbang_out_io, *in = bitbang_in_io;
 
-		for (int bit = 7; bit >= 0; bit--) {
-			gpio_set(bitbang_out, out >> bit & 1);
-			gpio_set(PIN_CLK, true);
-			in = (uint8_t)(in << 1 | gpio_get(bitbang_in));
-			gpio_set(PIN_CLK, false);
+	gpio_set(PIN_CS, false);
+	if (tx == NULL) {
+		/* the map read: clock in, nothing out */
+		*out = 2;
+		for (uint32_t i = 0; i < length; i++) {
+			uint8_t v;
+
+			*clk = 2; v = (uint8_t)((*in & 1) << 7);
+			*clk = 0; *clk = 2; v |= (uint8_t)((*in & 1) << 6);
+			*clk = 0; *clk = 2; v |= (uint8_t)((*in & 1) << 5);
+			*clk = 0; *clk = 2; v |= (uint8_t)((*in & 1) << 4);
+			*clk = 0; *clk = 2; v |= (uint8_t)((*in & 1) << 3);
+			*clk = 0; *clk = 2; v |= (uint8_t)((*in & 1) << 2);
+			*clk = 0; *clk = 2; v |= (uint8_t)((*in & 1) << 1);
+			*clk = 0; *clk = 2; v |= (uint8_t)(*in & 1);
+			*clk = 0;
+			if (rx) {
+				rx[i] = v;
+			}
 		}
-		if (rx) {
-			rx[i] = in;
+	} else {
+		for (uint32_t i = 0; i < length; i++) {
+			uint8_t o = tx[i], v = 0;
+
+			for (int bit = 7; bit >= 0; bit--) {
+				*out = (o >> bit & 1) ? 2 : 0;
+				*clk = 2;
+				if (rx) {
+					v = (uint8_t)(v << 1 | (*in & 1));
+				}
+				*clk = 0;
+			}
+			if (rx) {
+				rx[i] = v;
+			}
 		}
 	}
 	gpio_set(PIN_CS, true);
