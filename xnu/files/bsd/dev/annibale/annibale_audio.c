@@ -27,8 +27,6 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
-#include <kern/sched_prim.h>
-#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -380,81 +378,6 @@ audio_recording_init(void)
 	    loader_sound[0]);
 }
 
-
-/* miro: audio_tone=N plays N seconds of a 440 Hz square wave into the sink at
- * bring-up, so the kernel -> ADSP -> I2S -> amplifier path can be checked
- * without the iOS HAL.  Default off. */
-static void
-audio_tone_thread(void *arg __unused, wait_result_t w __unused)
-{
-	uint32_t seconds = (uint32_t)(uintptr_t)arg;
-	int16_t frames[480 * ANNIBALE_AUDIO_CHANNELS];
-	uint32_t phase = 0;
-
-	/* the ADSP's GPR channel and the AudioReach graphs take a few seconds */
-	delay_for_interval(10, NSEC_PER_SEC);
-	printf("annibale-audio: audio_tone: %u s of 440 Hz into the sink\n", seconds);
-	for (uint32_t n = 0; n < seconds * 100; n++) {
-		for (uint32_t i = 0; i < 480; i++) {
-			int16_t s;
-
-			phase += 440 * 2;
-			if (phase >= ANNIBALE_AUDIO_RATE) {
-				phase -= ANNIBALE_AUDIO_RATE;
-			}
-			s = phase < ANNIBALE_AUDIO_RATE / 2 ? 6000 : -6000;
-			frames[2 * i] = s;
-			frames[2 * i + 1] = s;
-		}
-		audio_play(frames, 480);
-		delay_for_interval(10, NSEC_PER_MSEC);
-	}
-	printf("annibale-audio: audio_tone: done\n");
-	{
-		extern kern_return_t thread_terminate(thread_t thread);
-
-		thread_terminate(current_thread());
-	}
-}
-
-static void
-audio_tone_start(uint32_t seconds)
-{
-	thread_t t;
-
-	if (kernel_thread_start(audio_tone_thread, (void *)(uintptr_t)seconds, &t) != KERN_SUCCESS) {
-		printf("annibale-audio: audio_tone: no thread\n");
-		return;
-	}
-	thread_deallocate(t);
-}
-
-
-/* miro: heartbeat=1 prints one line a second so a stalled boot can be told
- * apart from a log-capture limit. */
-static void
-annibale_heartbeat_thread(void *arg __unused, wait_result_t w __unused)
-{
-	unsigned n = 0;
-
-	for (;;) {
-		printf("annibale: beat %u\\n", n++);
-		delay_for_interval(1000, NSEC_PER_MSEC);
-	}
-}
-
-static void
-annibale_heartbeat_start(void)
-{
-	thread_t t;
-
-	if (kernel_thread_start(annibale_heartbeat_thread, NULL, &t) != KERN_SUCCESS) {
-		printf("annibale: heartbeat: no thread\\n");
-		return;
-	}
-	thread_deallocate(t);
-}
-
 void
 annibale_audio_init(void)
 {
@@ -468,13 +391,6 @@ annibale_audio_init(void)
 	}
 	report_call = thread_call_allocate(audio_report, NULL);
 	audio_recording_init();
-	{
-		uint32_t beat = 0;
-		(void)PE_parse_boot_argn("heartbeat", &beat, sizeof(beat));
-		if (beat != 0) {
-			annibale_heartbeat_start();
-		}
-	}
 	annibale_virtio_sound_init();
 	annibale_haptic_init();
 	annibale_buttons_init();
@@ -486,29 +402,11 @@ annibale_audio_init(void)
 	extern void annibale_camera_init(void);
 	extern void annibale_iris_init(void);
 	annibale_adsp_init();
-	/*
-	 * audio_reach=0 leaves the ADSP AudioReach bring-up out: its feeder thread was seen to panic
-	 * (annibale_audio_reach_send_cmd's command at a freed heap address) on a run that also brought
-	 * the WCN7850 up, and a Wi-Fi test needs the kernel to stay alive longer than the audio needs.
-	 */
-	uint32_t audio_reach = 1;
-	(void)PE_parse_boot_argn("audio_reach", &audio_reach, sizeof(audio_reach));
-	if (audio_reach != 0) {
-		annibale_audio_reach_init();
-	} else {
-		printf("annibale-audio: audio_reach=0: the ADSP AudioReach bring-up is left out\n");
-	}
+	annibale_audio_reach_init();
 	annibale_mic_init();
 	annibale_camera_init();
 	annibale_iris_init();
 	mhi_pcie_init();
 	adreno8_init();                   /* boot-arg adreno8=N: the Adreno 830's stepper, on this phone (bsd/dev/adreno8.c) */
 	annibale_outbox_init();            /* boot-arg outbox_mb=N: memory in one piece for kern.annibale.outbox (annibale_threads.c) */
-	extern void annibale_net_ring_init(void);
-	annibale_net_ring_init();          /* boot-arg net_ring_dbg=1: the host frame ring (annibale_threads.c) */
-	uint32_t audio_tone = 0;
-	(void)PE_parse_boot_argn("audio_tone", &audio_tone, sizeof(audio_tone));
-	if (audio_tone != 0) {
-		audio_tone_start(audio_tone);
-	}
 }

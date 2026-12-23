@@ -935,31 +935,11 @@ annibale_audio_amp_probe(void)
 		if (annibale_i2c_xfer(TFA_ADDR_TOP, NULL, 0, NULL, 0) ||
 		    annibale_i2c_xfer(TFA_ADDR_BOT, NULL, 0, NULL, 0)) {
 			uint16_t rev_top = 0, rev_bot = 0;
-			uint8_t top = TFA_ADDR_TOP;
-			/*
-			 * The address the top amplifier answers at is the board's, not the chip's: the K90's
-			 * is 0x36 while miro's bus scan lists 0x34 and 0x35 (a read of the revision at 0x36
-			 * gives 0). The wrong address made tfa986x_powerdown_both() fail (top=0 bottom=1),
-			 * which left the amplifiers in PWDN and made annibale_audio_amp_power() refuse to
-			 * start them: haptics worked and the speakers never did (2026-12-09). Take the first
-			 * candidate whose revision register reads a chip id.
-			 */
-			static const uint8_t top_candidates[] = { TFA_ADDR_TOP, 0x35u, 0x37u };
-
-			for (size_t candidate = 0; candidate < sizeof(top_candidates); candidate++) {
-				uint16_t rev = 0;
-
-				if (amp_reg_read16(top_candidates[candidate], TFA6X_REG_REV, &rev) && rev != 0 &&
-				    rev != 0xffffu) {
-					top = top_candidates[candidate];
-					rev_top = rev;
-					break;
-				}
-			}
+			(void)amp_reg_read16(TFA_ADDR_TOP, TFA6X_REG_REV, &rev_top);
 			(void)amp_reg_read16(TFA_ADDR_BOT, TFA6X_REG_REV, &rev_bot);
 			detected_amp = AMP_TYPE_TFA986X;
 			annibale_guard_pcm_volume();
-			addr_top = top;
+			addr_top = TFA_ADDR_TOP;
 			addr_bot = TFA_ADDR_BOT;
 			/* Leave both amps in PWDN=1 until ADSP I2S1 BCLK is active */
 			(void)tfa986x_powerdown_both();

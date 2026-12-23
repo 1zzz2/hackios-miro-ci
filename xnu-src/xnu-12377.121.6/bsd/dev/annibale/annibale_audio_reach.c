@@ -406,18 +406,11 @@ annibale_audio_reach_send_cmd(const void *raw_pkt, uint32_t raw_len, const char 
 	if (reach_buffer == NULL || raw_pkt == NULL || raw_len < 24 || raw_len > sizeof(struct gpr_pkt)) {
 		return false;
 	}
-	/*
-	 * The packet used to be a 1028-byte local, and the zeroing of it was seen to walk off the
-	 * feeder thread's 16 KiB kernel stack (panic "Unhandled implementation specific error" with the
-	 * fault in the bzero this frame called): the reach call chain already carries one of these per
-	 * graph command. cmd_oob_lock serialises the senders, so one static packet serves them all and
-	 * costs the stack nothing.
-	 */
-	static struct gpr_pkt p;
-
-	lck_mtx_lock(cmd_oob_lock);
+	struct gpr_pkt p;
 	memcpy(p.buf, raw_pkt, raw_len);
 	p.len = raw_len;
+
+	lck_mtx_lock(cmd_oob_lock);
 	if (p.len > 512) {
 		uint32_t payload_len = p.len - 40;
 		if (map_handle != 0 && payload_len <= BUFFER_BYTES - CMD_OFFSET) {
@@ -872,7 +865,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 	bool report_drain = false;
 
 	say("feeder thread running, waiting for LPASS ADSP GPR channel...\n");
-	for (unsigned wait = 0; wait < 600 && !annibale_adsp_gpr_ready(); wait++) {
+	for (unsigned wait = 0; wait < 240 && !annibale_adsp_gpr_ready(); wait++) {
 		delay_for_interval(50, NSEC_PER_MSEC);
 	}
 	if (annibale_adsp_gpr_ready()) {
@@ -900,7 +893,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			last_vol_gen = cur_gen;
 			vol_below = cur_below;
 			vol_muted = cur_muted;
-			annibale_guard_attenuation(vol_muted ? ANNIBALE_GUARD_SILENT : vol_below);
+			/* 3 dB under what iOS sets: on 12-08, after the boost was gone, iOS's 50% (23 dB down)
+			 * was still heard as a little loud */
+			annibale_guard_attenuation(vol_muted ? ANNIBALE_GUARD_SILENT : vol_below + 3 * 8);
 			annibale_audio_amp_set_volume(vol_below, vol_muted);
 		}
 
@@ -1143,46 +1138,19 @@ annibale_audio_reach_init(void)
 	(void)smmu_configure_bypass(AUDIO_STREAM_ALT1);
 	(void)smmu_configure_bypass(AUDIO_STREAM_ALT2);
 
-	/*
-	 * 3. Locate the 64 KiB DMA buffer in the loader's low-DMA window.
-	 *
-	 * The window is shared by several drivers with fixed carve-outs: Wi-Fi/MHI owns
-	 * everything below low + 96 MiB; adsp_fastrpc_lowdma_pick() carves its 12 MiB heap
-	 * plus staging just below the modem arena and hyp_assign()s it to the ADSP; the
-	 * modem arena sits below the IPA TZ header pages.  The old fixed address
-	 * 0xcf66f000 fell inside that FastRPC heap, so once a FastRPC session attached
-	 * (the Wi-Fi bring-up triggers one) the AP's next write into the buffer was a
-	 * synchronous external abort -- the panic seen at annibale_audio_reach_send_cmd+0x120
-	 * writing the APM command at CMD_OFFSET.  Put the buffer in the slot between the
-	 * FastRPC heap/staging and the modem arena floor instead (1 MiB clear of both),
-	 * still above Wi-Fi and below the IPA TZ pages.
-	 */
+	/* 3. Locate 64 KiB DMA buffer in lowdma [0xcf66f000, 0xcf67f000) */
 	uint64_t low = 0, mb = 0;
 	if (PE_parse_boot_argn("lowdma", &low, sizeof(low)) && low != 0) {
 		if (!PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb)) || mb == 0) {
 			mb = 128;
 		}
 		uint64_t low_end = low + (mb << 20);
-		uint64_t wifi_ceiling = (low + 0x06000000ULL + 0xfffffULL) & ~0xfffffULL;
-		uint64_t arena_top = low_end > 0x0012c000ULL ? (low_end - 0x0012c000ULL) & ~0xfffffULL : 0;
-		uint64_t modem_safe = (low + 0x070c0000ULL + 0xfffffULL) & ~0xfffffULL;
-		uint64_t modem_min = arena_top > 0x00e00000ULL ? arena_top - 0x00e00000ULL : 0;
-		uint64_t modem_floor = modem_safe < modem_min ? modem_min : modem_safe;
-		uint64_t candidate = 0;
-
-		if (modem_floor > BUFFER_BYTES + 0x100000ULL) {
-			candidate = (modem_floor - BUFFER_BYTES - 0x100000ULL) & ~0xffffULL;
-		}
-		if (low_end <= 0x100000000ULL && candidate >= wifi_ceiling &&
-		    candidate + BUFFER_BYTES <= low_end) {
-			buffer_pa = candidate;
-			say("64 KiB DMA buffer placed at PA %#llx (clears FastRPC heap ending below %#llx)\n",
-			    buffer_pa, modem_floor);
-		} else if (low_end <= 0x100000000ULL && low_end - 0x400000ULL >= wifi_ceiling) {
-			buffer_pa = (low_end - 0x400000ULL) & ~0xffffULL;
-			say("64 KiB DMA buffer placed at PA %#llx (top of lowdma)\n", buffer_pa);
-		} else {
+		if (LOWDMA_AUDIO_PA >= low && LOWDMA_AUDIO_PA + BUFFER_BYTES <= low_end) {
 			buffer_pa = LOWDMA_AUDIO_PA;
+		} else if (low_end <= 0x100000000ULL) {
+			buffer_pa = low + ((mb - 1) << 20);
+		} else {
+			buffer_pa = low + 0x766f000ULL;
 		}
 	} else {
 		buffer_pa = LOWDMA_AUDIO_PA;
@@ -1201,7 +1169,11 @@ annibale_audio_reach_init(void)
 	if (ring_storage == NULL) {
 		ring_storage = kalloc_data(RING_FRAMES * CHANNELS * sizeof(int16_t), Z_WAITOK | Z_ZERO);
 	}
-	annibale_guard_configure(true, 18 * 8);
+	/* No gain before the guard: the TFA986x amplifiers keep the vendor profile's gain, so full
+	 * scale is already the amplifiers' loudest. iOS's volume arrives as attenuation (its 50% is
+	 * 23 dB under the top); the 12 dB boost this had put 50% at 11 dB under full scale and left
+	 * the top of the range to the limiters. */
+	annibale_guard_configure(true, 0);
 	annibale_guard_attenuation(18 * 8);
 
 	/* 5. Configure secondary MI2S TLMM pins */

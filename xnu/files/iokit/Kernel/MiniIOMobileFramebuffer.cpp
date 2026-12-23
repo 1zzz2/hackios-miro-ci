@@ -22,6 +22,7 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 
@@ -50,6 +51,8 @@ micros(uint64_t absolute)
 #include "MiniFramebufferFlip.inc"
 
 extern "C" void annibale_tl(const char * format, ...) __printflike(1, 2);
+extern "C" int cpu_number(void);
+extern "C" void annibale_touch_display_power(bool on);  /* bsd/dev/annibale/annibale_goodix.c */
 extern "C" uint32_t annibale_frames_shown;        /* (bsd/sys/annibale_input.h) */
 
 /* IOConnectCallMethod selectors of the framebuffer user client (iOS 16.5) */
@@ -92,6 +95,7 @@ enum {
 
 static uint64_t gFBLogged[2];           /* selectors already reported */
 static uint8_t  gFBCalls[128];          /* how many calls of each selector were traced */
+static uint64_t gFBVSyncTicks, gFBVSyncNotifications;
 
 /* MobileGestalt needs a matching width, height and pixel density to select a screen class.
  * Defaults retain the D22 display. fbwidth/fbheight/fbpitch select another profile;
@@ -114,11 +118,6 @@ static TUNABLE(uint32_t, gFBPitch, "fbpitch", 0);
 static TUNABLE(uint32_t, gFBScale, "fbscale", 0);
 /* Boot-arg fbtrace=N: log the first N calls of every selector (default 3). */
 static TUNABLE(uint32_t, gFBTrace, "fbtrace", 3);
-/* Boot-arg fb_island=1: draw the resting island mask (the baseline geometry in
- * MiniFramebufferIsland.h). The default 0 turns the mask off completely: no black capsule is
- * written to the frames, and the display shows the panel's own camera hole; the iOS-side island
- * status-bar layout is unaffected by this switch. */
-static TUNABLE(uint32_t, gFBIsland, "fb_island", 0);
 
 /*
  * A recording of the screen, for a machine one cannot look at while it runs (the phone is
@@ -167,8 +166,6 @@ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 1);
  */
 static TUNABLE(uint32_t, gThreads, "fb_threads", 3);
 static TUNABLE(uint32_t, gRows, "fb_rows", 1);           /* draw only the rows that changed: see dirtyBand() */
-static TUNABLE(uint32_t, gPhaseStats, "fb_phase_stats", 1);  /* per-phase timings in the 5 s log line */
-static TUNABLE(uint32_t, gDirtyLayers, "fb_dirty_layers", 0);  /* multi-layer bottom drawn by dirty rows (opt-in) */
 #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
 static TUNABLE(uint32_t, gQueue, "fb_queue", 1);
 static inline unsigned
@@ -253,6 +250,8 @@ struct RowTiming {
 	const char *mode;
 	uint64_t dirty, draw;
 	uint32_t band;
+	uint64_t presenter, helper, top;        /* (helper mode) each thread's share, the presenter's rows to the island's bottom */
+	uint32_t presenterCpu, helperCpu, topRows, clockMhz;
 };
 
 class IOMobileFramebuffer : public IOService
@@ -307,10 +306,13 @@ public:
 	/* how the display is doing: frames and time spent drawing them here since fStatSince */
 	uint32_t        fStatFrames;
 	uint64_t        fStatSince, fStatDrawing;
-	uint64_t        fStatHash, fStatFlipWait, fStatLayers;  /* fb_phase_stats: time in dirtyBand, flip wait, showLayers */
 	/* ... and how evenly: hardware refresh intervals when available, copy-begin intervals otherwise */
 	uint64_t        fLastFrame;
 	uint32_t        fLastFrameRefresh;
+	bool            fTraceNextPowerLatch;  /* first observed latch after a power request, under fLock */
+	bool            fPowerOffRequested;    /* under fLock */
+	thread_call_t   fScreenOffCall;
+	uint64_t        fScreenOffDeadline;    /* under fLock */
 	uint32_t        fFrameTimes[FRAME_TIMES + 1], fFramePauses, fFrameLongest;
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
 	bool            fDiff;
@@ -326,9 +328,6 @@ public:
 	uint32_t        fWholeFrames, fUnhashed, fStatUnhashed, fLastChangedRows;
 	uint32_t        fSourceTl;
 	bool            fSingleLayer;           /* this frame is one surface, in the bottom layer */
-	bool            fDirtyBottom;           /* fb_dirty_layers=1: drawLayer() is the bottom of a multi-layer frame */
-	bool            fDirtyLayersCandidate;  /* this swap may use the multi-layer dirty path */
-	int32_t         fUpperX0, fUpperY0, fUpperX1, fUpperY1;  /* panel rows the upper layers cover */
 	uint32_t        fStatUnchanged;         /* frames with no row changed, not drawn */
 	uint64_t        fStatBandRows;          /* panel rows drawn */
 	uint64_t        fStatChangedRows;       /* source rows that actually changed (not the first..last span) */
@@ -385,6 +384,7 @@ public:
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
 	void noteLatch(uint64_t frame_when);
 	void flipWatchdog(void);
+	static void screenOff(thread_call_param_t self, thread_call_param_t unused);
 	void finishSwapLocked();
 	void presenter(void);
 	static void presenterMain(void * self, wait_result_t result);
@@ -409,15 +409,10 @@ public:
 	uint64_t        fHelperGeneration;
 	unsigned        fHelpersBusy, fHelpersStarted;
 	uint32_t *      fHelperBlend[7];
-	/*
-	 * A panel row per drawer (0 the presenter) for the island's rows: drawRows() makes the row
-	 * here, masks it, and copies it out once. The panel's buffers are write-combined, so masking
-	 * in place read 362x106 pixels back at about a microsecond each: 20 to 30 ms a frame whenever
-	 * those rows changed (upstream g37f).
-	 */
-	uint32_t *      fIslandRow[8];
+	uint32_t *      fIslandRow[8];          /* a panel row per drawer (0 the presenter) for the island's rows: drawRows() */
 	bool ensureRecBuffer(uint32_t wantMB);
 	void resetRecHeader(uint64_t durationNs, uint64_t startDelayNs, bool scanout);
+	uint64_t recBytes(void) const;
 	void flushRecCache(void);
 	void recordFrame(const uint8_t * swap, MiniIOSurface * s, bool clearedBlack, bool drewPanel, uint64_t now);
 	void recordScanout(uint8_t * to, uint32_t width, uint32_t height);
@@ -505,12 +500,11 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	fLock = IOLockAlloc();
 	fSwapLock = IOLockAlloc();
+	if (gFBIdleProbe == 3) {
+		fScreenOffCall = thread_call_allocate(screenOff, this);
+	}
 	fSourceTl = 0;
 	PE_parse_boot_argn("fb_src_tl", &fSourceTl, sizeof(fSourceTl));
-	fDirtyBottom = false;
-	fDirtyLayersCandidate = false;
-	fUpperX0 = fUpperY0 = fUpperX1 = fUpperY1 = 0;
-	fStatHash = fStatFlipWait = fStatLayers = 0;
 	if (panel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
 		IOLog("MiniIOMobileFramebuffer: no thread to put frames on the panel with\n");
 		return false;
@@ -553,12 +547,8 @@ IOMobileFramebuffer::start(IOService * provider)
 	fColumn = IONewZero(uint32_t, fPanelWidth);
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
 	islandMask(&fIsland, fPanelWidth, fPanelHeight);
-	if (gFBIsland) {
-		IOLog("MiniIOMobileFramebuffer: resting island black on the panel at %d,%d, %dx%d\n", fIsland.x0, fIsland.y0,
-		    fIsland.w, fIsland.h);
-	} else {
-		IOLog("MiniIOMobileFramebuffer: resting island mask disabled (fb_island=0)\n");
-	}
+	IOLog("MiniIOMobileFramebuffer: resting island black on the panel at %d,%d, %dx%d\n", fIsland.x0, fIsland.y0, fIsland.w,
+	    fIsland.h);
 	fDiff = gDiff != 0;
 	fDiffLeft = fDiffTop = ~0u;
 	fStatRowsFrom = fStatRowsTo = -1;
@@ -739,6 +729,10 @@ IOMobileFramebuffer::noteLatch(uint64_t frame_when)
 		annibale_tl("tl: l %u at %llu frame %u source ctl_flush\n", latch_swap,
 		    (unsigned long long)micros(latched), latch_frame);
 	}
+	if (has_latch && fTraceNextPowerLatch) {
+		fTraceNextPowerLatch = false;
+		annibale_tl("fb power: latch swap=%u frame=%u at=%llu us\n", latch_swap, latch_frame, micros(latched));
+	}
 }
 
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
@@ -812,11 +806,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	copy_began = began;
 	IOLockLock(fLock);
 	uint8_t * target;
-	uint64_t flip_began = mach_absolute_time();
 	while ((target = flip_target(fBase)) == NULL) {
+		bool refresh_failed = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0;
 		IOLockUnlock(fLock);
 		IOLockLock(fSwapLock);
-		if (fSwapsWaiting > 1) {
+		if (refresh_failed || fSwapsWaiting > 1) {
 			fStatLost++;
 			finishSwapLocked();
 			IOLockUnlock(fSwapLock);
@@ -824,9 +818,6 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 		IOLockUnlock(fSwapLock);
 		IOLockLock(fLock);
-	}
-	if (gPhaseStats) {
-		fStatFlipWait += mach_absolute_time() - flip_began;
 	}
 	fBase = target;
 	report = fSwapsShown < 8;
@@ -848,11 +839,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	noteLatch(copy_began);
 	RowTiming row_timing = {};
 	source_begin = source_tl ? mach_absolute_time() : 0;
-	uint64_t layers_began = gPhaseStats ? mach_absolute_time() : 0;
 	showLayers(swap, surfaces, set, report, &layers, &recorded, &cleared_black, source_tl ? &row_timing : NULL);
-	if (gPhaseStats) {
-		fStatLayers += mach_absolute_time() - layers_began;
-	}
 	source_end = source_tl ? mach_absolute_time() : 0;
 	drew_panel = flip.ready ? flip.drew : (layers != 0 || cleared_black);
 	flip_present(swap_id);
@@ -936,19 +923,6 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    fStatUnchanged, fStatBandRows / fStatFrames, fStatRowsFrom, fStatRowsTo,
 			    fStatChangedRows / fStatFrames, fStatUnhashed);
 		}
-		if (gPhaseStats) {
-			uint64_t hash_ns, flip_ns, layers_ns, copy_ns;
-
-			absolutetime_to_nanoseconds(fStatHash, &hash_ns);
-			absolutetime_to_nanoseconds(fStatFlipWait, &flip_ns);
-			absolutetime_to_nanoseconds(fStatLayers, &layers_ns);
-			copy_ns = layers_ns > hash_ns ? layers_ns - hash_ns : 0;
-			IOLog("MiniIOMobileFramebuffer: phases a frame: gpu %llu us, hash %llu us, flip %llu us, layers %llu us, copy~ %llu us\n",
-			    waiting / fStatFrames / NSEC_PER_USEC, hash_ns / fStatFrames / NSEC_PER_USEC,
-			    flip_ns / fStatFrames / NSEC_PER_USEC, layers_ns / fStatFrames / NSEC_PER_USEC,
-			    copy_ns / fStatFrames / NSEC_PER_USEC);
-			fStatHash = fStatFlipWait = fStatLayers = 0;
-		}
 		if (gFilter == 2) {
 			absolutetime_to_nanoseconds(fStatSettleTime, &beat);
 			IOLog("MiniIOMobileFramebuffer: %u frames drawn again filtered, %llu us each; %u reused\n", fStatSettled,
@@ -991,9 +965,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	IOLockUnlock(fLock);
 	if (row_timing.mode != NULL) {
-		annibale_tl("tl: src %u begin %llu end %llu layers %u dirty %llu draw %llu mode %s band %u\n",
+		annibale_tl("tl: src %u begin %llu end %llu layers %u dirty %llu draw %llu mode %s band %u surf %u fmt %#x "
+		    "p %llu@%u h %llu@%u top %llu/%u clk %u\n",
 		    swap_id, micros(source_begin), micros(source_end), layers, micros(row_timing.dirty), micros(row_timing.draw),
-		    row_timing.mode, row_timing.band);
+		    row_timing.mode, row_timing.band, swapWord(swap, SWAP_SURFACE(0)),
+		    surfaces[0] != NULL ? surfaces[0]->info.pixelFormat : 0u, micros(row_timing.presenter),
+		    row_timing.presenterCpu, micros(row_timing.helper), row_timing.helperCpu, micros(row_timing.top),
+		    row_timing.topRows, row_timing.clockMhz);
 	} else if (source_tl) {
 		annibale_tl("tl: src %u begin %llu end %llu layers %u\n", swap_id, micros(source_begin), micros(source_end), layers);
 	}
@@ -1081,6 +1059,26 @@ IOMobileFramebuffer::flipWatchdog(void)
 	IOLockUnlock(fLock);
 }
 
+void
+IOMobileFramebuffer::screenOff(thread_call_param_t self, thread_call_param_t)
+{
+	auto *owner = static_cast<IOMobileFramebuffer *>(self);
+	IOLockLock(owner->fLock);
+	if (owner->fPowerOffRequested && owner->fScreenOffDeadline != 0 &&
+	    mach_absolute_time() >= owner->fScreenOffDeadline) {
+		owner->fScreenOffDeadline = 0;
+		if (owner->fLayersShown == 0 && dcs.lock != NULL) {
+			IOLockLock(dcs.lock);
+			int error = flip_probe_autorefresh(0, true);
+			if (error != 0) {
+				annibale_tl("fb power: screen-off pause skipped error=%d\n", error);
+			}
+			IOLockUnlock(dcs.lock);
+		}
+	}
+	IOLockUnlock(owner->fLock);
+}
+
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
 class IOMobileFramebufferUserClient : public IOUserClient
@@ -1115,3 +1113,78 @@ public:
 };
 
 #include "MiniFramebufferUserClient.inc"
+
+SYSCTL_DECL(_kern_annibale);
+
+static int
+fb_display_activity SYSCTL_HANDLER_ARGS
+{
+	char text[320];
+	uint32_t gdsc = 0, ahb = 0, mdp = 0, frames = 0, tear = 0, autorefresh = 0;
+	bool readable = false;
+	uint32_t intf = __atomic_load_n(&gFBIdleProbeIntf, __ATOMIC_ACQUIRE);
+
+	if (intf != 0) {
+		gdsc = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_GDSCR);
+		ahb = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_AHB_CBCR);
+		mdp = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_MDP_CBCR);
+		/* MDSS register reads require a powered domain and running register clocks. */
+		if (flip.mdss != 0 && intf >= 1 && intf <= 2 &&
+		    (gdsc >> 31) != 0 && ((ahb | mdp) >> 31) == 0) {
+			uint32_t base = FLIP_INTF(intf);
+			frames = flip_rd(base + FLIP_INTF_FRAME_COUNT);
+			tear = flip_rd(base + FLIP_INTF_TEAR_COUNT);
+			autorefresh = flip_rd(base + FLIP_INTF_AUTOREFRESH);
+			readable = true;
+		}
+	}
+	int n = snprintf(text, sizeof(text), "vsync_ticks=%llu vsync_sent=%llu dcs_mode=%u brightness_requested=%u brightness_sent=%u",
+	    (unsigned long long)__atomic_load_n(&gFBVSyncTicks, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gFBVSyncNotifications, __ATOMIC_RELAXED), gDcs,
+	    MiniIOMobileFramebufferDCSWanted(), __atomic_load_n(&dcs.sent, __ATOMIC_RELAXED));
+	if (n < 0 || (size_t)n >= sizeof(text)) {
+		return EOVERFLOW;
+	}
+	int m = snprintf(text + n, sizeof(text) - (size_t)n,
+	    " mdss_readable=%u intf=%u gdsc=%u ahb=%u mdp=%u frames=%u tear=%u autorefresh=%u",
+	    (unsigned)readable, intf, gdsc, ahb, mdp, frames, tear, autorefresh);
+	if (m < 0 || (size_t)m >= sizeof(text) - (size_t)n) {
+		return EOVERFLOW;
+	}
+	return SYSCTL_OUT(req, text, (size_t)n + (size_t)m + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, display_activity, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, fb_display_activity, "A", "Framebuffer notifications and DCS brightness values");
+
+static int
+fb_autorefresh_probe SYSCTL_HANDLER_ARGS
+{
+	int value = 0, changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value < 1 || value > 4) {
+		return EINVAL;
+	}
+	IOMobileFramebuffer *owner = gFBInstance;
+	if (gFBIdleProbe != 2 || owner == NULL || dcs.lock == NULL) {
+		return ENOTSUP;
+	}
+	IOLockLock(owner->fLock);
+	IOLockLock(dcs.lock);
+	if (value == 4) {
+		error = flip_resume_probe_locked("manual", true) ? 0 : EIO;
+	} else {
+		static const unsigned pause_seconds[] = {0, 8, 80};
+		unsigned seconds = pause_seconds[value - 1];
+		error = seconds != 0 && !owner->fPowerOffRequested ? EBUSY : flip_probe_autorefresh(seconds);
+	}
+	IOLockUnlock(dcs.lock);
+	IOLockUnlock(owner->fLock);
+	return error;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, display_autorefresh_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, fb_autorefresh_probe, "I", "fb_idle_probe=2: 1 samples a short pause; 2 and 3 pause up to 8 and 80 seconds; 4 resumes");

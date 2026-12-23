@@ -47,6 +47,7 @@ extern int vsnprintf(char *, size_t, const char *, va_list);
 #if defined(GENERIC_GIC_V3_IRQ)
 extern void gic_v3_irq_quiesce(void);
 extern void gic_v3_irq_cpu_shutdown(void);
+extern bool gic_v3_its_queue_close(void);
 #endif
 
 void loader_log_putc(char c);
@@ -62,7 +63,7 @@ extern bool annibale_iris_return_quiesce(void);
 extern bool annibale_camera_return_quiesce(void);
 extern void annibale_modem_stop(void);
 extern bool annibale_modem_return_quiesce(void);
-extern void MiniIOMobileFramebufferQuiesce(void);   /* iokit/Kernel/MiniFramebufferFlip.inc */
+extern bool MiniIOMobileFramebufferQuiesce(void);   /* iokit/Kernel/MiniFramebufferFlip.inc */
 extern void MiniIOMobileFramebufferPowerOff(void);
 boolean_t annibale_halting_poweroff = FALSE;
 extern bool annibale_ufs_quiesce(void);
@@ -625,13 +626,16 @@ static_kvtophys(const void *va)
 /*
  * What iOS asked for when it ended the run (loader_return_for), for the loader in the return
  * stub's x4, which carries nothing else on an orderly return: LOADER_INTENT_MAGIC with
- * LOADER_INTENT_POWEROFF or LOADER_INTENT_RESTART in the low byte (xnuloader's copy of these is
- * in loader_01_base_log_dt.inc).  A loader started from its menu then powers the phone off or
- * restarts it; one the host started keeps its command loop.  0: nothing asked.
+ * LOADER_INTENT_POWEROFF, LOADER_INTENT_RESTART or LOADER_INTENT_GESTURE in the low byte
+ * (xnuloader's copy of these is in loader_01_base_log_dt.inc).  A loader started from its menu
+ * then powers the phone off or restarts it, or, for the five-finger gesture, waits in Fastboot
+ * for the person and the computer with no time limit; one the host started keeps its command
+ * loop.  0: nothing asked.
  */
 #define LOADER_INTENT_MAGIC     0x52455455524E0000ULL   /* "RETURN" */
 #define LOADER_INTENT_POWEROFF  1
 #define LOADER_INTENT_RESTART   2
+#define LOADER_INTENT_GESTURE   3
 static uint64_t loader_return_intent;
 
 /*
@@ -826,19 +830,28 @@ loader_return(void)
 	bool iris_quiesced = cpus_stopped && annibale_iris_return_quiesce();
 	bool cam_quiesced = cpus_stopped && annibale_camera_return_quiesce();
 	bool modem_quiesced = annibale_modem_return_quiesce();
+#if defined(GENERIC_GIC_V3_IRQ)
+	bool its_quiesced = gic_v3_its_queue_close();
+#else
+	bool its_quiesced = true;
+#endif
 	annibale_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
 	annibale_haptic_quiesce();      /* or the PMIC's haptics block of the other phone, if it was configured */
 	annibale_torch_quiesce();       /* or the other phone's, lit on its PMIC's flash module */
-	if (annibale_halting_poweroff) {
-		MiniIOMobileFramebufferPowerOff();
-	} else {
-		MiniIOMobileFramebufferQuiesce();       /* the display back on the boot framebuffer, the last frame in it (fb_flip) */
+	bool display_quiesced = cpus_stopped;
+	if (cpus_stopped) {
+		if (annibale_halting_poweroff) {
+			MiniIOMobileFramebufferPowerOff();
+		} else {
+			display_quiesced = MiniIOMobileFramebufferQuiesce();
+		}
 	}
 
 	hv_wdt_pet_NOW();
 	/* reason 3 keeps loader memory held even if every kernel CPU is off. */
-	loader_jump((iris_quiesced && cam_quiesced && modem_quiesced && ufs_quiesced) ? 0 : 3,
-	    !iris_quiesced ? 9 : !cam_quiesced ? 10 : !modem_quiesced ? 4 : !ufs_quiesced ? 13 : 0);
+	uint64_t held_device = !iris_quiesced ? 9 : !cam_quiesced ? 10 : !modem_quiesced ? 4 : !its_quiesced ? 11 :
+	    !display_quiesced ? 12 : !ufs_quiesced ? 13 : 0;
+	loader_jump(held_device == 0 ? 0 : 3, held_device);
 }
 
 /* iOS shuts down (poweroff) or restarts: the loader is told which, then the run ends as loader_return does. */
@@ -848,6 +861,16 @@ void
 loader_return_for(bool poweroff)
 {
 	loader_return_intent = LOADER_INTENT_MAGIC | (poweroff ? LOADER_INTENT_POWEROFF : LOADER_INTENT_RESTART);
+	loader_return();
+}
+
+/* A person held five fingers on the screen: the loader is told so, then the run ends as loader_return does. */
+void loader_return_by_gesture(void);
+
+void
+loader_return_by_gesture(void)
+{
+	loader_return_intent = LOADER_INTENT_MAGIC | LOADER_INTENT_GESTURE;
 	loader_return();
 }
 

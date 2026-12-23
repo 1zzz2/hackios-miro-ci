@@ -34,6 +34,35 @@
 #include <pexpert/arm64/board_config.h>
 #include <kern/kalloc.h>
 #include <kern/machine.h>
+
+/* miro: watchdog — hand the machine back to the loader instead of hanging in silence */
+#include <pexpert/pexpert.h>
+#include <kern/debug.h>
+#include <kern/misc_protos.h>
+
+static uint64_t miro_wdt_start, miro_wdt_secs;
+
+void
+miro_wdt_tick(void)
+{
+	uint64_t now = __builtin_arm_rsr64("CNTVCT_EL0");
+	uint64_t freq = (uint64_t)gPEClockFrequencyInfo.timebase_frequency_hz;
+
+	if (miro_wdt_start == 0) {
+		int secs = 80;
+		if (!PE_parse_boot_argn("mirowdt", &secs, sizeof(secs))) {
+			secs = 80;
+		}
+		miro_wdt_secs = (secs > 0) ? (uint64_t)secs : 0;
+		miro_wdt_start = now | 1;
+		return;
+	}
+	if (miro_wdt_secs != 0 && freq != 0 && (now - miro_wdt_start) / freq >= miro_wdt_secs) {
+		uint64_t secs = miro_wdt_secs;
+		miro_wdt_secs = 0;
+		panic("miro: no progress for %llu s (watchdog)", (unsigned long long)secs);
+	}
+}
 #include <kern/cpu_number.h>
 #include <kern/percpu.h>
 #include <kern/thread.h>
@@ -483,6 +512,7 @@ wfe_to_deadline_or_interrupt(uint32_t cid, uint64_t wfe_deadline, cpu_data_t *cd
 void __attribute__((noreturn))
 cpu_idle(void)
 {
+	miro_wdt_tick();
 	cpu_data_t     *cpu_data_ptr = getCpuDatap();
 	processor_t     processor = current_processor();
 	uint64_t        new_idle_timeout_ticks = 0x0ULL, lastPop;

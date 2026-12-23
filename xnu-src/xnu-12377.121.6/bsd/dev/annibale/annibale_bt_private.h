@@ -15,22 +15,19 @@
 
 #define BT_BAUD                 115200u
 #define BT_UART_RX_BYTES        4096u   /* annibale_bt_uart.c's receive buffer */
-#define BT_BAUD_HIGH            3200000u
+#define BT_BAUD_HIGH            3000000u
 #define QCA_BAUDRATE_115200     0x00
 #define QCA_BAUDRATE_3000000    0x0e
-#define QCA_BAUDRATE_3200000    0x11
 
 /* clocks, pins and the engine's own checks (protocol, FIFO interface); false after saying why */
 bool annibale_bt_uart_open(void);
 /* 8N1, RTS/CTS flow control, BT_BAUD at that oversampling (16 or 32); the receiver started, the buffer emptied */
 bool annibale_bt_uart_config(uint32_t oversampling);
-/* dynamic baud rate switch (115200 <-> 3200000): reconfigures S6 RCG clock & GENI dividers */
+/* dynamic baud rate switch (115200 <-> 3000000): reconfigures S6 RCG clock & GENI dividers */
 bool annibale_bt_uart_set_baud(uint32_t baud);
 uint32_t annibale_bt_uart_get_baud(void);
 /* waits until the engine has sent every byte (the chip's CTS may hold it); the RX FIFO is drained meanwhile */
 bool annibale_bt_uart_write(const uint8_t *data, uint32_t length);
-/* how many TX stall recoveries happened in this boot (0: no recovery; follow-up command retries stay off) */
-uint32_t annibale_bt_uart_tx_recoveries(void);
 /* the RX FIFO into the receive buffer, whole words while there is room; how many bytes came */
 uint32_t annibale_bt_uart_poll(void);
 void annibale_bt_uart_irq_clear(void);
@@ -43,13 +40,6 @@ void annibale_bt_hex(const char *what, const uint8_t *data, uint32_t length);
 
 /* Hold RFR inactive during a controller baud transition, then restore automatic flow control. */
 void annibale_bt_uart_flow_control(bool enabled);
-
-/* mhi_pcie_power.c: BT_EN (PM8550VE-F GPIO3) low 20 ms, then high: resets the WCN7850 BT half to its ROM */
-void annibale_bt_power_cycle(void);
-
-/* annibale_bt_uart.c: TX FIFO status / drain it before a bring-up retry (FORCE_DEFAULT does not clear it) */
-uint32_t annibale_bt_uart_tx_fifo_status(void);
-uint32_t annibale_bt_uart_tx_flush(const char *why);
 
 /* bt=4 (annibale_bt_ios.c): /dev/uart.bluetooth, com.apple.uart.sk.bluetooth and the Skywalk nexus for bluetoothd */
 void annibale_bt_ios_early(void);

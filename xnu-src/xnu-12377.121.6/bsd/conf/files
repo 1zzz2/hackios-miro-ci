@@ -113,7 +113,6 @@ bsd/dev/annibale/annibale_input.c		standard
 bsd/dev/annibale/annibale_threads.c	standard
 bsd/dev/annibale/annibale_virtio_input.c	standard
 bsd/dev/annibale/annibale_goodix.c	standard
-bsd/dev/annibale/annibale_fts.c	standard
 bsd/dev/annibale/annibale_battery_state.c	standard
 bsd/dev/annibale/annibale_ufs.c	standard
 bsd/dev/annibale/annibale_ufshc.c	standard
@@ -175,6 +174,7 @@ bsd/dev/annibale/annibale_iris_hw.c	standard
 bsd/dev/annibale/annibale_iris_hfi.c	standard
 bsd/dev/annibale/annibale_sensors.c	standard
 bsd/dev/annibale/annibale_ipa.c		standard
+bsd/dev/annibale/annibale_qtee.c	standard
 bsd/dev/annibale/annibale_modem.c	standard
 
 bsd/libkern/crc32.c			standard
@@ -702,18 +702,3 @@ bsd/skywalk/packet/packet_kern.c		optional skywalk bound-checks
 bsd/skywalk/packet/pbufpool.c			optional skywalk bound-checks
 bsd/skywalk/packet/pbufpool_kern.c		optional skywalk bound-checks
 bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk bound-checks
-bsd/dev/annibale/annibale_loader_net.c		standard
-bsd/dev/pk/pk.c		standard
-bsd/dev/pk/annibale_pk_platform.c		standard
-bsd/dev/pk/PeachCe.c		standard
-bsd/dev/pk/PeachHtc.c		standard
-bsd/dev/pk/PeachHtt.c		standard
-bsd/dev/pk/PeachMhiFirmware.c		standard
-bsd/dev/pk/PeachMhiHost.c		standard
-bsd/dev/pk/PeachRsn.c		standard
-bsd/dev/pk/PeachRx.c		standard
-bsd/dev/pk/PeachSrng.c		standard
-bsd/dev/pk/PeachStation.c		standard
-bsd/dev/pk/PeachTx.c		standard
-bsd/dev/pk/PeachWlfw.c		standard
-bsd/dev/pk/PeachWmi.c		standard

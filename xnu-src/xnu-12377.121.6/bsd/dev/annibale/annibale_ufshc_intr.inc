@@ -46,6 +46,28 @@ static uint32_t hc_async_err_logs;
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern void gic_v3_spi_mask(uint32_t intid);
 extern void gic_v3_spi_unmask(uint32_t intid);
+extern bool gic_v3_spi_state(uint32_t intid, unsigned *enabled, unsigned *pending);
+extern int gic_v3_spi_route_report(uint32_t intid, const char *label, char *text, unsigned size);
+extern void thread_set_thread_name(thread_t thread, const char *name);
+
+static int
+ufshc_irq_route_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	unsigned enabled, pending;
+	char route[208], text[288];
+	if (!gic_v3_spi_state(UFSHC_SPI_INTID, &enabled, &pending) ||
+	    gic_v3_spi_route_report(UFSHC_SPI_INTID, "ufs", route, sizeof(route)) < 0) {
+		return ENXIO;
+	}
+	int length = snprintf(text, sizeof(text), "ufs_enable=%u ufs_pending=%u ufs_interrupts=%llu %s",
+	    enabled, pending, os_atomic_load(&hc_interrupts, relaxed), route);
+	return SYSCTL_OUT(req, text, MIN((size_t)length + 1, sizeof(text)));
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, ufs_native_irq_route, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, ufshc_irq_route_sysctl, "A", "UFS controller GIC route and interrupt count");
+
 #ifndef _UFSHC_DCACHE_CLEAN_INVAL_DEFINED
 #define _UFSHC_DCACHE_CLEAN_INVAL_DEFINED
 static inline void

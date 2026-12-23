@@ -297,7 +297,6 @@ annibale_gpu_speed(uint32_t *mhz, uint32_t *changes)
 	}
 }
 
-/* The processor governor's tick asks for a lower speed vote on an idle GPU (AnnibaleGPUIdleSpeed). */
 void
 annibale_gpu_speed_idle(void)
 {
@@ -394,4 +393,3 @@ annibale_gpu_stop(void)
 	}
 	adreno8_bo_stop();
 }
-

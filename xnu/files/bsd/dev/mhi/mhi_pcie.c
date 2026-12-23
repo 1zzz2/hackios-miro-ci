@@ -94,6 +94,8 @@ extern void loader_log_line(const char *line);
 extern bool disable_serial_output;
 extern bool disable_kprintf_output;
 extern uint64_t mhi_pcie_get_sink_pa(void);
+extern bool gic_v3_spi_state(uint32_t intid, unsigned *enabled, unsigned *pending);
+extern int gic_v3_spi_route_report(uint32_t intid, const char *label, char *text, unsigned size);
 void mhi_pcie_msi_init(uint64_t msi_phys);
 
 static bool leaving;
@@ -167,6 +169,11 @@ wr(vm_offset_t address, uint32_t value)
 #define PCIE_MSI_INTR_MASK(g)     (0x082c + (g) * 12)
 #define PCIE_MSI_INTR_STATUS(g)   (0x0830 + (g) * 12)
 #define PCIE_MSI_PHYS             0x40200000UL      /* dedicated MSI address outside WCN7850 BAR0 (0x40400000) */
+#define PARF_INT_ALL_STATUS       0x0224
+#define PARF_INT_ALL_MASK         0x022c
+#define PARF_INT_ALL_2_STATUS     0x0500
+#define PARF_INT_ALL_2_MASK       0x0508
+#define PCIE_GLOBAL_INTID         172             /* int_global_int, level high */
 
 /*
  * The clock controller's power domains for root complex 0: gcc_pcie_0_gdsc at 0x6b004 and
@@ -215,11 +222,6 @@ static const struct { uint32_t offset; const char *name; } pcie0_clocks[] = {
 /* the endpoint the device tree expects (wlan_kiwi, line 1005: supported-ids <0x1107>) */
 #define WCN_VENDOR                0x17cb
 #define WCN7850_DEVICE            0x1107
-/* miro's card is the same WCN7850 family under another id: mhi_pcie.c's device-tree note says
- * wlan_kiwi's supported-ids is 0x1107, and the Redmi K80 Pro's DT says wlan_peach's is 0x110e
- * (WCN7880 Peach v2). Both answer the same MHI/wlfw interface; the older port saw 0x110e enumerate. */
-#define WCN_PEACH_DEVICE          0x110e
-
 
 /* the card's register block (Linux 6.6 drivers/bus/mhi/common.h 17-27, 111-114) */
 #define MHI_REGLEN                0x00
@@ -247,12 +249,6 @@ static const struct { uint32_t offset; const char *name; } pcie0_clocks[] = {
 
 static vm_offset_t parf, phy, dm_core, conf, pcie_sm, gcc, tlmm;
 static uint32_t ep_vendor, ep_device, ep_bar0, ep_bar1;
-
-static inline bool
-ep_is_wcn(void)
-{
-	return ep_vendor == WCN_VENDOR && (ep_device == WCN7850_DEVICE || ep_device == WCN_PEACH_DEVICE);
-}
 static bool ep_alive, link_up;
 static uint32_t power;                       /* pcie_power=1: mhi_pcie_power.c, BAR0 assigned */
 
@@ -336,18 +332,23 @@ domain_state(uint32_t value)
 
 /* Whether the root complex's registers may be read: both domains on and the needed clocks running. */
 static bool
-show_power(void)
+pcie_regs_readable(bool report)
 {
 	uint32_t a = rd(gcc + GDSC_PCIE0), b = rd(gcc + GDSC_PCIE0_PHY);
 	bool readable = (a & GDSC_PWR_ON) && (b & GDSC_PWR_ON);
 
-	printf("pcie: the clock controller's PCIe power domains: root complex %#010x is %s, the phy %#010x is %s\n",
-	    a, domain_state(a), b, domain_state(b));
-	for (unsigned i = 0; i < sizeof(pcie0_clocks) / sizeof(pcie0_clocks[0]); i++) {
+	if (report) {
+		printf("pcie: the clock controller's PCIe power domains: root complex %#010x is %s, the phy %#010x is %s\n",
+		    a, domain_state(a), b, domain_state(b));
+	}
+	unsigned clocks = report ? sizeof(pcie0_clocks) / sizeof(pcie0_clocks[0]) : PCIE0_CLOCKS_NEEDED;
+	for (unsigned i = 0; i < clocks; i++) {
 		uint32_t cbcr = rd(gcc + pcie0_clocks[i].offset);
 
-		printf("pcie: clock %s (CBCR %#lx) %#010x: %s\n", pcie0_clocks[i].name,
-		    (unsigned long)(GCC_PHYS + pcie0_clocks[i].offset), cbcr, (cbcr & CBCR_CLK_OFF) ? "off" : "running");
+		if (report) {
+			printf("pcie: clock %s (CBCR %#lx) %#010x: %s\n", pcie0_clocks[i].name,
+			    (unsigned long)(GCC_PHYS + pcie0_clocks[i].offset), cbcr, (cbcr & CBCR_CLK_OFF) ? "off" : "running");
+		}
 		if (i < PCIE0_CLOCKS_NEEDED && (cbcr & CBCR_CLK_OFF)) {
 			readable = false;
 		}
@@ -442,21 +443,6 @@ ep_conf(unsigned where)
 	return rd(conf + (where & ~3u));
 }
 
-/* Peach native driver (pk.c) endpoint config access */
-uint32_t
-mhi_pcie_pk_config_read(uint32_t where)
-{
-	return conf != 0 ? ep_conf(where) : 0xffffffffu;
-}
-
-void
-mhi_pcie_pk_config_write(uint32_t where, uint32_t value)
-{
-	if (conf != 0) {
-		wr(conf + (where & ~3u), value);
-	}
-}
-
 static uint32_t region_offset[7] = { 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18 };
 static const char *const region_name[7] = { "ctrl1", "ctrl2", "lbar", "ubar", "lar", "ltar", "utar" };
 
@@ -525,42 +511,6 @@ show_bars(void)
 	}
 }
 
-/*
- * The card's own ASPM control while the firmware and the driver bring the link up: off, as
- * ath12k does (ath12k_pci_aspm_disable, "MHI M2 problems").  A 32-bit read-modify-write of the
- * express capability's LNKCTL; its upper half is the read-only LNKSTA.  Called from step 3 with
- * the config window still mapped, so the write goes to the card's own config space.
- */
-static int
-disable_endpoint_aspm(void)
-{
-	uint32_t express = 0, cap, head = 0, hops = 0;
-
-	for (cap = ep_conf(0x34) & 0xfc; cap != 0 && hops++ < 48; cap = head >> 8 & 0xfc) {
-		head = ep_conf(cap);
-		if ((head & 0xff) == 0x10) {
-			express = cap;
-			break;
-		}
-		if ((head >> 8 & 0xfc) == cap) {
-			break;
-		}
-	}
-	if (express == 0) {
-		printf("pcie: the card's express capability was not found; its ASPM is left alone\n");
-		return 0;
-	}
-	{
-		uint32_t at = (express + 0x10) & ~3u;
-		uint32_t before = ep_conf(at);
-
-		wr(conf + at, before & ~0x3u);
-		printf("pcie: the card's ASPM disabled: LNKCTL %#06x -> %#06x\n",
-		    before & 0xffff, ep_conf(at) & 0xffff);
-	}
-	return 1;
-}
-
 static void
 show_capabilities(void)
 {
@@ -597,18 +547,15 @@ static void
 assign_bar0(void)
 {
 	uint32_t base = (PCIE_MEM_BASE + BAR0_SIZE - 1) & ~(BAR0_SIZE - 1), last = base + BAR0_SIZE - 1;
-	uint32_t win_last = (uint32_t)PCIE_MEM_END - 1;   /* the DT range, as the root port forwards it */
 
 	wr(conf + 0x10, base | (ep_bar0 & 0xf));
 	wr(conf + 0x14, 0);
 	wr(conf + 0x04, rd(conf + 0x04) | 0x6);               /* memory space, bus master */
-	wr(dm_core + 0x20, (win_last & 0xfff00000u) |
-	    (((uint32_t)PCIE_MEM_BASE >> 16) & 0xfff0u));   /* the root port's memory window: the whole range */
+	wr(dm_core + 0x20, (last & 0xfff00000u) | ((base >> 16) & 0xfff0u));   /* the root port's memory window */
 	ep_bar0 = ep_conf(0x10);
 	ep_bar1 = ep_conf(0x14);
-	printf("pcie: BAR0 assigned: %#010x %#010x, command %#06x; the root port forwards %#x..%#x "
-	    "(BAR0 itself %#x..%#x)\n", ep_bar0, ep_bar1, ep_conf(0x04) & 0xffff,
-	    (uint32_t)PCIE_MEM_BASE, win_last, base, last);
+	printf("pcie: BAR0 assigned: %#010x %#010x, command %#06x; the root port forwards %#x..%#x\n", ep_bar0,
+	    ep_bar1, ep_conf(0x04) & 0xffff, base, last);
 }
 
 /* region 0 onto the config space of the device on the link: bus 1 device 0 function 0 (pci-msm.c 3614) */
@@ -639,7 +586,7 @@ mhi_pcie_msi_init(uint64_t msi_phys)
 		wr(dm_core + PCIE_MSI_INTR_MASK(g), 0);
 		wr(dm_core + PCIE_MSI_INTR_STATUS(g), 0xffffffffu);
 	}
-	printf("pcie: RC0 DesignWare MSI receiver initialized at target %#llx (GICv3 edge SPI INTID 181..184)\n",
+	printf("pcie: RC0 DesignWare MSI receiver initialized at target %#llx\n",
 	    (unsigned long long)msi_phys);
 }
 
@@ -659,6 +606,34 @@ mhi_pcie_msi_ack(unsigned g, uint32_t mask)
 		return;
 	}
 	wr(dm_core + PCIE_MSI_INTR_STATUS(g), mask);
+}
+
+int
+mhi_pcie_msi_report(char *text, unsigned size)
+{
+	unsigned enabled, pending, intx_pending = 0, intx_enabled = 0;
+	char route[240];
+
+	if (!mhi_pcie_radio() || gcc == 0 || parf == 0 || dm_core == 0 ||
+	    !pcie_regs_readable(false) || !gic_v3_spi_state(PCIE_GLOBAL_INTID, &enabled, &pending) ||
+	    gic_v3_spi_route_report(PCIE_GLOBAL_INTID, "global", route, sizeof(route)) < 0) {
+		return -1;
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		unsigned e, p;
+		if (!gic_v3_spi_state(181 + i, &e, &p)) {
+			return -1;
+		}
+		intx_enabled |= e << i;
+		intx_pending |= p << i;
+	}
+	return snprintf(text, size,
+	    "dw_status=%#x dw_enable=%#x dw_mask=%#x parf_status=%#x parf_mask=%#x "
+	    "global_enable=%u global_pending=%u intx_enabled=%#x intx_pending=%#x "
+	    "parf2_status=%#x parf2_mask=%#x %s",
+	    mhi_pcie_msi_status(0), rd(dm_core + PCIE_MSI_INTR_ENABLE(0)), rd(dm_core + PCIE_MSI_INTR_MASK(0)),
+	    rd(parf + PARF_INT_ALL_STATUS), rd(parf + PARF_INT_ALL_MASK), enabled, pending, intx_enabled, intx_pending,
+	    rd(parf + PARF_INT_ALL_2_STATUS), rd(parf + PARF_INT_ALL_2_MASK), route);
 }
 
 static void
@@ -715,14 +690,10 @@ probe_endpoint(void)
 		    "pcie: is the next batch's first task, and step 1's pin and domain lines say where to start.\n");
 		return;
 	}
-	printf("pcie: step 3a: reading iATU region 0 (the boot loader's window)\n");
 	region0_read(iatu, save);
 	printf("pcie: step 3: region 0 was type %#x %s cpu %#010x..%#010x -> %#010x; remapped to config for the probe\n",
 	    save[0] & 0x1f, (save[1] & IATU_ENABLE) ? "enabled" : "disabled", save[2], save[4], save[5]);
-	printf("pcie: step 3b: writing iATU region 0 as a config type-0 window to bus %u devfn %#x\n", 1, 0);
 	config_window();
-	printf("pcie: step 3c: iATU written (readback %#010x); reading the endpoint's vendor/device id\n",
-	    rd(iatu + IATU_LTAR(0)));
 
 	ep_vendor = ep_conf(0x00) & 0xffff;
 	ep_device = ep_conf(0x00) >> 16;
@@ -734,8 +705,7 @@ probe_endpoint(void)
 		ep_alive = ep_vendor == WCN_VENDOR;
 		if (ep_alive) {
 			printf("pcie: vendor %04x is Qualcomm; device %#x is %s\n", ep_vendor, ep_device,
-			    (ep_device == WCN7850_DEVICE || ep_device == WCN_PEACH_DEVICE) ?
-		    "exactly the WCN7850 family this port knows" :
+			    ep_device == WCN7850_DEVICE ? "exactly the WCN7850 of the device tree" :
 			    "some other Qualcomm function of this card family");
 		}
 		show_bars();
@@ -744,15 +714,6 @@ probe_endpoint(void)
 			enable_ep_msi();
 		}
 		show_capabilities();
-		{
-			uint32_t aspm = 1;
-
-			if (PE_parse_boot_argn("pcie_aspm", &aspm, sizeof(aspm)) && aspm == 0) {
-				printf("pcie: pcie_aspm=0: the card's ASPM is left as the boot firmware left it\n");
-			} else {
-				disable_endpoint_aspm();
-			}
-		}
 		printf("pcie: command %#010x, interrupt pin %u line %u\n", ep_conf(0x04),
 		    (ep_conf(0x3c) >> 16) & 0xff, ep_conf(0x3c) >> 24);
 	}
@@ -839,8 +800,8 @@ read_apps_smmu_header(void)
 	uint32_t scr0, gbpa, gfsr, gfsynr0, gfsynr1, idr0, idr1;
 
 	mhi_pcie_pause("step 6: map apps SMMU global registers");
-	if (!show_power() || !(rd(dm_core + PCIE20_LINKCTRLSTATUS) & LINK_ACTIVE) ||
-	    !ep_is_wcn()) {
+	if (!pcie_regs_readable(true) || !(rd(dm_core + PCIE20_LINKCTRLSTATUS) & LINK_ACTIVE) ||
+	    ep_vendor != WCN_VENDOR || ep_device != WCN7850_DEVICE) {
 		printf("pcie: step 6: PCIe power, link or endpoint check failed; apps SMMU left unread\n");
 		return;
 	}
@@ -895,12 +856,12 @@ read_mhi_boot(vm_offset_t mhi, uint32_t where)
 	uint32_t bhi, bhie;
 
 	mhi_pcie_pause("step 5: BHI, BHIe and RID-to-SID registers");
-	if (!show_power()) {
+	if (!pcie_regs_readable(true)) {
 		printf("pcie: step 5: power or clocks unavailable; stopped\n");
 		return;
 	}
 	if (!(rd(dm_core + PCIE20_LINKCTRLSTATUS) & LINK_ACTIVE) ||
-	    !ep_is_wcn() ||
+	    ep_vendor != WCN_VENDOR || ep_device != WCN7850_DEVICE ||
 	    (where & (BAR0_SIZE - 1)) != 0 || where > PCIE_MEM_END - BAR0_SIZE) {
 		printf("pcie: step 5: link, endpoint or BAR0 range check failed; stopped\n");
 		return;
@@ -929,39 +890,6 @@ read_mhi_boot(vm_offset_t mhi, uint32_t where)
 	}
 	printf("pcie: step 5: read PARF RID-to-SID configuration\n");
 	read_sid_route();
-}
-
-/* A spin on the ARM generic timer's counter: the delay devices of this build (assert_wait_timeout,
- * delay_for_interval) did not wake a thread started this early, while CNTVCT_EL0 runs from boot. */
-static inline uint64_t
-mhi_pcie_rdtime(void)
-{
-	uint64_t value;
-
-	__asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(value));
-	return value;
-}
-
-static inline uint64_t
-mhi_pcie_timebase(void)
-{
-	uint64_t value;
-
-	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(value));
-	return value;
-}
-
-static void
-mhi_pcie_wait_seconds(uint32_t seconds)
-{
-	uint64_t deadline = 0, now = 0;
-
-	/* CNTFRQ_EL0 reads 0 under this firmware, so the counter cannot be turned into seconds: use the
-	 * kernel's uptime, which the rest of the kernel already times its waits with. */
-	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
-	do {
-		clock_get_uptime(&now);
-	} while (now < deadline);
 }
 
 static void
@@ -996,23 +924,15 @@ read_mhi(bool boot_status)
 		/* outbound region 1, memory: cpu == pci over the BAR (dw_pcie_prog_outbound_atu's layout) */
 		wr(iatu + IATU_CTRL2(1), 0);
 		wr(iatu + IATU_CTRL1(1), 0);
-		wr(iatu + IATU_LBAR(1), (uint32_t)PCIE_MEM_BASE);
+		wr(iatu + IATU_LBAR(1), where);
 		wr(iatu + IATU_UBAR(1), 0);
-		wr(iatu + IATU_LAR(1), (uint32_t)PCIE_MEM_END - 1);
-		wr(iatu + IATU_LTAR(1), (uint32_t)PCIE_MEM_BASE);
+		wr(iatu + IATU_LAR(1), where + BAR0_SIZE - 1);
+		wr(iatu + IATU_LTAR(1), where);
 		wr(iatu + IATU_UTAR(1), 0);
 		wr(iatu + IATU_CTRL2(1), IATU_ENABLE);
 		printf("pcie: outbound region 1 maps %#x..%#x to the same PCI addresses (ctrl2 %#010x)\n", where,
 		    where + BAR0_SIZE - 1, rd(iatu + IATU_CTRL2(1)));
-		printf("pcie: region 1 readback: ctrl1 %#010x ctrl2 %#010x lbar %#010x ubar %#010x lar %#010x ltar %#010x utar %#010x\n",
-		    rd(iatu + IATU_CTRL1(1)), rd(iatu + IATU_CTRL2(1)), rd(iatu + IATU_LBAR(1)),
-		    rd(iatu + IATU_UBAR(1)), rd(iatu + IATU_LAR(1)), rd(iatu + IATU_LTAR(1)),
-		    rd(iatu + IATU_UTAR(1)));
-		printf("pcie: link before the BAR0 read: linkctrlstatus %#010x (active %u) parf ltssm %#010x\n",
-		    rd(dm_core + PCIE20_LINKCTRLSTATUS), !!(rd(dm_core + PCIE20_LINKCTRLSTATUS) & LINK_ACTIVE),
-		    rd(parf + PARF_LTSSM));
 	}
-	mhi_pcie_pause("step 4: read the card's BAR0 registers (region 1 is set, the first memory access)");
 	mhi = ml_io_map(where & ~0xfffUL, 0x1000 + (where & 0xfff));
 	if (mhi == 0) {
 		printf("pcie: the card's BAR0 at %#x cannot be mapped\n", where);
@@ -1071,7 +991,8 @@ mhi_pcie_pause(const char *what)
 		return;
 	}
 	printf("pcie: next, in %u s: %s\n", pause_s, what);
-	mhi_pcie_wait_seconds(pause_s);
+	assert_wait_timeout((event_t)&pause_s, THREAD_UNINT, pause_s * 1000, NSEC_PER_MSEC);
+	thread_block(THREAD_CONTINUE_NULL);
 }
 
 /* ---- step 10: the card, for the driver (annibale_lx.c) ------------------------------------------------- */
@@ -1084,210 +1005,22 @@ mhi_pcie_radio(void)
 	return radio_card.bar0 != 0;
 }
 
-
-/* miro MRRS (2026-12-09): UniXNU/Ath12kWifi's board layer forces the WCN7850
- * endpoint's PCIe Device Control MRRS to 128 B because the endpoint reads
- * host memory in the largest pieces that register allows. Our survey keeps
- * iATU region 0 on the endpoint's config space after step 7, so conf+off
- * still addresses its DEVCTL here. Default off; pcie_mrrs=1 prints and sets. */
-static void
-pcie_mrrs_128(void)
-{
-	uint32_t en = 0, head = 0, v, after;
-	unsigned cap, hops = 0, off;
-
-	if (!PE_parse_boot_argn("pcie_mrrs", &en, sizeof(en)) || en == 0 || conf == 0)
-		return;
-	for (cap = ep_conf(0x34) & 0xfc; cap != 0 && hops++ < 48; cap = head >> 8 & 0xfc) {
-		head = ep_conf(cap);
-		if ((head & 0xff) == 0x10)
-			break;
-		if ((head >> 8 & 0xfc) == cap)
-			break;
-	}
-	if ((head & 0xff) != 0x10) {
-		printf("pcie: mrrs: endpoint express capability not found\n");
-		return;
-	}
-	off = (cap + 8) & ~3u;
-	v = rd(conf + off);
-	printf("pcie: mrrs: express cap %#x DEVCTL %#06x, MRRS field %u = %u B\n",
-	    cap, v & 0xffff, (v >> 12) & 7, 128u << ((v >> 12) & 7));
-	if (en == 1 && (v & 0x7000u)) {
-		wr(conf + off, v & ~0x7000u);
-		after = rd(conf + off);
-		printf("pcie: mrrs: forced to 128 B, readback %#010x (field %u)\n",
-		    after, (after >> 12) & 7);
-	} else {
-		printf("pcie: mrrs: left as is (boot arg %u, field %u)\n",
-		    en, (v >> 12) & 7);
-	}
-}
-
 /* the driver's power-up: the firmware to mission mode (step 7), QRTR on the IPCR channels (step 8), the card kept awake */
 int
 mhi_pcie_radio_boot(void)
 {
-	if (!mhi_pcie_radio() || !mhi_pcie_firmware(&radio_card))
+	if (!mhi_pcie_radio() || !mhi_pcie_firmware(&radio_card) || !mhi_pcie_ipcr()) {
 		return EIO;
-	pcie_mrrs_128();
-	if (!mhi_pcie_ipcr())
-		return EIO;
+	}
 	mhi_pcie_wake();
 	return 0;
-}
-
-/*
- * handoff 14.76: phase 2 of the cold-boot calibration. Android's cnss2 does not just reset the MHI
- * after CAL_DONE: cnss_cold_boot_cal_done_hdlr turns WLAN_EN off and the card's seven regulators
- * off, then the REGISTER_DRIVER path turns them on again and re-runs the whole firmware boot
- * (cnss2 log 14.945..15.79: mode OFF, WLAN_EN 0, vregs off, vregs on, WLAN_EN 1, MISSION_MODE,
- * WLFW server arrives). This repeats the step 7/8 bring-up after a real power cycle.
- */
-bool
-mhi_pcie_cold_boot_cycle(void)
-{
-	struct mhi_pcie_windows windows = { parf, phy, dm_core, gcc, tlmm };
-	struct mhi_pcie_card card;
-
-	printf("pcie: cbc: phase 2: the WLAN power cycle (not just the MHI reset)\n");
-	mhi_pcie_ipcr_pause(true);
-	mhi_pcie_power_down();
-	if (!mhi_pcie_power_up(&windows)) {
-		printf("pcie: cbc: the second power-up failed\n");
-		return false;
-	}
-	link_up = (rd(dm_core + PCIE20_LINKCTRLSTATUS) & LINK_ACTIVE) != 0;
-	printf("pcie: cbc: after the power cycle the link is %s\n", link_up ? "up" : "down");
-	/* the card's config space and BAR0 reset with its power: wait until the endpoint answers, then redo
-	 * the step 3 probe and the config window the boot path does before step 7 (kernel-cep42). */
-	for (unsigned i = 0; i < 500 && (rd(conf) & 0xffffu) == 0xffffu; i++) {
-		delay_for_interval(2, NSEC_PER_MSEC);
-	}
-	printf("pcie: cbc: endpoint vendor id after the power cycle: %#x\n", rd(conf) & 0xffffu);
-	probe_endpoint();
-	config_window();
-	card = (struct mhi_pcie_card){ parf, dm_core, conf, ep_bar0 & ~0xfu };
-	if (!mhi_pcie_firmware(&card)) {
-		printf("pcie: cbc: the second firmware boot failed\n");
-		return false;
-	}
-	if (!mhi_pcie_ipcr()) {
-		printf("pcie: cbc: the IPCR channels did not come up after the second boot\n");
-		return false;
-	}
-	mhi_pcie_ipcr_pause(false);
-	printf("pcie: cbc: the second boot is up (firmware mission mode, IPCR up); waiting for WLFW\n");
-	return true;
-}
-
-/*
- * handoff 14.84: the in-place handoff. Android's second boot of the cold-boot calibration is the
- * mission boot itself (host_cap cal_done=1, HTC ready 61 ms later); the kernel has already reached
- * exactly that state. The driver therefore attaches to the running firmware: no power cycle, no
- * second boot, no driver WLFW/QMI request (the kernel's WLFW client is the session owner). The
- * driver only connects HTC/WMI and registers the radio.
- */
-bool
-mhi_pcie_attach_driver_inplace(void)
-{
-	struct mhi_pcie_card card = { parf, dm_core, conf, ep_bar0 & ~0xfu };
-	int started;
-
-	printf("pcie: attach: the firmware stays in mission; the driver attaches in place (no power cycle, no third boot)\n");
-	radio_card = card;
-	started = annibale_lx_start();
-	printf("pcie: attach: annibale_lx_start returned %d\n", started);
-	return started == 0;
-}
-
-/*
- * handoff 14.83 (Route B): the kernel's cold-boot calibration finished in phase 2 (mode mission,
- * calibration data in the chip's NVMEM). The driver path is then booted for real: a WLAN power
- * cycle, the step 7 image boot and IPCR as the driver expects (pcie=10's radio_boot), then
- * annibale_lx_start(). The kernel WLFW client has been released by the caller first. The next
- * boot's host_cap says cal_done=1 (pcie_cal_done=1), so the firmware skips calibration and is
- * expected to start HTC/WMI.
- */
-bool
-mhi_pcie_handoff_to_driver(void)
-{
-	struct mhi_pcie_windows windows = { parf, phy, dm_core, gcc, tlmm };
-	struct mhi_pcie_card card;
-	int started;
-
-	printf("pcie: handoff: the kernel calibration is done; the driver gets the card (power cycle + its own boot)\n");
-	mhi_pcie_ipcr_offline_set(true);        /* no QRTR datagram may go out while the MHI is rebuilt */
-	mhi_pcie_ipcr_pause(true);
-	mhi_pcie_power_down();
-	if (!mhi_pcie_power_up(&windows)) {
-		printf("pcie: handoff: the power-up for the driver failed\n");
-		mhi_pcie_ipcr_pause(false);
-		return false;
-	}
-	link_up = (rd(dm_core + PCIE20_LINKCTRLSTATUS) & LINK_ACTIVE) != 0;
-	printf("pcie: handoff: after the power cycle the link is %s\n", link_up ? "up" : "down");
-	/* the endpoint's config space and BAR0 reset with the card: wait for it and redo step 3 before step 7 */
-	for (unsigned i = 0; i < 500 && (rd(conf) & 0xffffu) == 0xffffu; i++) {
-		delay_for_interval(2, NSEC_PER_MSEC);
-	}
-	printf("pcie: handoff: endpoint vendor id: %#x\n", rd(conf) & 0xffffu);
-	probe_endpoint();
-	config_window();
-	mhi_pcie_dma_reset_for_handoff();
-	card = (struct mhi_pcie_card){ parf, dm_core, conf, ep_bar0 & ~0xfu };
-	radio_card = card;
-	/*
-	 * The driver's own lx_start() gives the radio its 72 MB first (mhi_pcie_radio_memory only hands
-	 * memory out while the firmware DMA window is untouched) and then calls lx_os_rproc_boot() to
-	 * boot the firmware (lx_os_rproc_boot pauses the kernel reader around it). So the kernel must
-	 * not boot the firmware here; it only keeps the QRTR senders quiet until that boot is done.
-	 */
-	printf("pcie: handoff: starting the driver (annibale_lx); it boots the firmware itself\n");
-	started = annibale_lx_start();
-	mhi_pcie_ipcr_pause(false);
-	mhi_pcie_ipcr_offline_set(false);
-	printf("pcie: handoff: annibale_lx_start returned %d\n", started);
-	return started == 0;
-}
-
-/* Peach native driver (pk.c): the calibration reset's power cycle, with SMMU/DMA kept. */
-extern bool mhi_pcie_pk_prepare(const struct mhi_pcie_card *card);
-bool
-mhi_pcie_pk_cycle(void)
-{
-	struct mhi_pcie_windows windows = { parf, phy, dm_core, gcc, tlmm };
-	struct mhi_pcie_card card;
-
-	printf("pk: platform: power cycle for the calibration reset\n");
-	mhi_pcie_power_down();
-	if (!mhi_pcie_power_up(&windows)) {
-		printf("pk: platform: power-up failed\n");
-		return false;
-	}
-	link_up = (rd(dm_core + PCIE20_LINKCTRLSTATUS) & LINK_ACTIVE) != 0;
-	printf("pk: platform: link after cycle: %s\n", link_up ? "up" : "down");
-	for (unsigned i = 0; i < 500 && (rd(conf) & 0xffffu) == 0xffffu; i++) {
-		delay_for_interval(2, NSEC_PER_MSEC);
-	}
-	probe_endpoint();
-	config_window();
-	card = (struct mhi_pcie_card){ parf, dm_core, conf, ep_bar0 & ~0xfu };
-	radio_card = card;
-	if (!mhi_pcie_pk_prepare(&card)) {
-		return false;
-	}
-	printf("pk: platform: power cycle done; SMMU/DMA kept\n");
-	return true;
 }
 
 bool
 mhi_pcie_radio_registers(uint64_t *pa, uint64_t *size)
 {
 	*pa = radio_card.bar0;
-	/* The driver reads TCSR_SOC_HW_VERSION at +0x1b00000 (bar at +0x1000000 in the DT range), so the
-	 * window it maps has to reach the end of the range, not just the two megabytes BAR0 sizes to. */
-	*size = (uint64_t)(PCIE_MEM_END - radio_card.bar0);
+	*size = BAR0_SIZE;
 	return mhi_pcie_radio();
 }
 
@@ -1315,16 +1048,6 @@ mhi_pcie_radio_file(const char *name, uint64_t *size)
 	} else if (strcmp(last, "m3.bin") == 0) {
 		(void)PE_parse_boot_argn("pcie_fw", &firmware, sizeof(firmware));
 		file = firmware == 3 ? "lfw-m3.bin" : "phy_ucode20.elf";
-	} else if (strcmp(last, "aux_ucode.bin") == 0) {
-		/* miro: ath12k's ATH12K_AUX_UC_FILE is the vendor's aux_ucode20.elf */
-		file = "aux_ucode20.elf";
-	} else if (strcmp(last, "qdss_trace_config_v2.cfg") == 0) {
-		/* pcie_qdss_cfg=NAME picks an alternate trace configuration without rebuilding the
-		 * RAM disk: the firmware may only require that message 0x44 arrived at all. */
-		static char qdss[48] = "qdss_trace_config_v2.cfg";
-
-		(void)PE_parse_boot_argn("pcie_qdss_cfg", qdss, sizeof(qdss));
-		file = qdss;
 	}
 	printf("pcie: the driver asks for %s: %s\n", last, file == NULL ? "not there" : file);
 	return file == NULL ? NULL : annibale_image_file("fw", file, size, &disk);
@@ -1334,20 +1057,7 @@ static void
 pcie_thread(void *parameter, __unused wait_result_t result)
 {
 	uint32_t steps = (uint32_t)(uintptr_t)parameter;
-	uint32_t delay_s = 0;
 	bool readable = false;
-
-	/* pcie_delay=N: touch the card N seconds after the kernel starts, so that the desktop comes
-	 * up first and a card that fails takes only itself down (the move the earlier K80 Pro port
-	 * asked for: bring WiFi up after the display handoff). */
-	PE_parse_boot_argn("pcie_delay", &delay_s, sizeof(delay_s));
-	if (delay_s != 0) {
-		printf("pcie: pcie_delay=%u: the card is left alone for %u s (desktop first)\n", delay_s, delay_s);
-		/* a busy wait: on this kernel an assert_wait_timeout from this thread was seen to never wake
-		 * (the state manager thread stayed asleep for the whole run), so wait in 100 ms steps. */
-		mhi_pcie_wait_seconds(delay_s);
-		printf("pcie: pcie_delay=%u: the wait is over, the card is next\n", delay_s);
-	}
 
 	mhi_pcie_pause("map the windows");
 	printf("pcie: step 1: map root complex 0 (%#lx, %#lx, %#lx) and read what the boot loader left\n",
@@ -1357,7 +1067,7 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	mhi_pcie_pause("read the clock controller");
-	readable = show_power();
+	readable = pcie_regs_readable(true);
 	for (unsigned i = 0; i < sizeof(card_pins) / sizeof(card_pins[0]); i++) {
 		char what[48];
 
@@ -1376,7 +1086,7 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 			printf("pcie: the power-up stopped; nothing more is read\n");
 			goto out;
 		}
-		readable = show_power();
+		readable = pcie_regs_readable(true);
 	}
 	if (!readable) {
 		printf("pcie: root complex 0 is powered down or unclocked, so its registers are left unread;\n"
@@ -1405,36 +1115,16 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 	if (steps >= 6) {
 		read_apps_smmu_header();
 	}
-	if (steps >= 7 && power && ep_is_wcn()) {
+	if (steps >= 7 && power && ep_alive && ep_device == WCN7850_DEVICE) {
 		struct mhi_pcie_card card = { parf, dm_core, conf, ep_bar0 & ~0xfu };
 
 		config_window();
-		{
-			uint32_t nw_pk = 0;
-
-			PE_parse_boot_argn("nw_pk", &nw_pk, sizeof(nw_pk));
-			if (steps >= 11 && nw_pk != 0) {
-				extern bool mhi_pcie_pk_prepare(const struct mhi_pcie_card *card);
-				extern void hakios_pk_ios_init(void);
-				extern int hakios_pk_start(void);
-
-				radio_card = card;
-				printf("pcie: step 7: Peach native core (pk.c): platform setup; no kernel MHI/QRTR/CBC\n");
-				if (!mhi_pcie_pk_prepare(&card)) {
-					printf("pcie: step 7: Peach platform preparation failed\n");
-					goto out;
-				}
-				hakios_pk_ios_init();
-				printf("pcie: step 7: starting the Peach native driver (pk.c)\n");
-				(void)hakios_pk_start();
-				goto out;
-			}
-		}
 		if (steps >= 10) {
 			/* (the driver asks for the WLFW service before it powers the card up and the router has a link) */
 			radio_card = card;
 			annibale_qmi_set_transport(&annibale_qrtr);
-			printf("pcie: step 10: the driver starts (annibale_lx.c): %d\n", annibale_lx_start());
+			int error = annibale_lx_start();
+			printf("pcie: step 10: the driver starts (annibale_lx.c): %d\n", error);
 		} else if (mhi_pcie_firmware(&card) && steps >= 8 && mhi_pcie_ipcr() && steps >= 9) {
 			mhi_pcie_wlfw();
 		}
@@ -1465,8 +1155,8 @@ mhi_pcie_init(void)
 	if (PE_parse_boot_argn("bt", &bt, sizeof(bt)) && bt >= 4) {
 		annibale_bt_ios_early();
 	}
-	if (steps > 11) {
-		steps = 11;
+	if (steps > 10) {
+		steps = 10;
 	}
 	if (kernel_thread_start(pcie_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

@@ -311,11 +311,13 @@ GenericARMPE::start(IOService * provider)
 
 		PE_parse_boot_argn("small_cores_after", &later, sizeof(later));
 		cpus[master_cpu]->run();
+		IOLog("miro: running master cpu %u, %u cores registered\n", master_cpu, count);
 		for (unsigned int number = 0; number < MAX_CPUS; number++) {
 			if (cpus[number] != NULL && number != (unsigned int)master_cpu) {
 				if (later != 0 && ml_get_topology_info()->cpus[number].l2_access_penalty != 0) {
 					continue;
 				}
+				IOLog("miro: running cpu %u\n", number);
 				cpus[number]->run();
 			}
 		}

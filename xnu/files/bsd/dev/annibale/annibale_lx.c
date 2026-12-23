@@ -27,6 +27,7 @@
 #include <sys/annibale_lx.h>
 #include <sys/annibale_net.h>
 #include <sys/annibale_sta.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
@@ -42,6 +43,8 @@ extern bool disable_kprintf_output;
 extern boolean_t ml_get_interrupts_enabled(void);
 
 #define say annibale_wifi_say
+
+SYSCTL_DECL(_kern_annibale);
 
 static LCK_GRP_DECLARE(lx_lock_group, "annibale-lx");
 static LCK_MTX_DECLARE(lx_lock, &lx_lock_group);
@@ -332,25 +335,8 @@ lx_os_firmware(const char *name, const void **data, unsigned long *size)
 int
 lx_os_rproc_boot(void)
 {
-	extern unsigned lx_os_option(const char *name);
-
-	if (lx_os_option("wifi_driver_attach_inplace") == 1) {
-		printf("lx: attach: the firmware is already in mission; the driver does not boot or reset it\n");
-		return 0;
-	}
 	if (mhi_pcie_radio()) {
-		/* handoff 14.83: the kernel's MHI reader exists since the kernel calibration; keep it off
-		 * the context arrays while the driver's own firmware boot rebuilds them, and let the
-		 * QRTR datagram path through again once the new IPCR is up (the driver's QMI needs it). */
-		extern void mhi_pcie_ipcr_pause(bool pause);
-		extern void mhi_pcie_ipcr_offline_set(bool offline);
-		int error;
-
-		mhi_pcie_ipcr_pause(true);
-		error = mhi_pcie_radio_boot();
-		mhi_pcie_ipcr_pause(false);
-		mhi_pcie_ipcr_offline_set(false);
-		return error;
+		return mhi_pcie_radio_boot();
 	}
 	return ENXIO;
 }
@@ -762,150 +748,58 @@ annibale_lx_prepare(void)
 	return lx_prepare();
 }
 
-/* miro 14.130: the kernel's cold-boot-calibration segment table, so the driver's mission boot can
- * hand the firmware the same memory the calibration data was written into. */
-static uint64_t lx_cal_pa[8];
-static uint32_t lx_cal_size[8];
-static uint32_t lx_cal_type[8];
-static unsigned lx_cal_n;
-
-void
-lx_cal_save(unsigned i, uint64_t pa, uint32_t size, uint32_t type)
+__attribute__((weak)) int
+lx_ring_report(char *text, unsigned size)
 {
-	if (i >= 8)
-		return;
-	lx_cal_pa[i] = pa;
-	lx_cal_size[i] = size;
-	lx_cal_type[i] = type;
-}
-
-void
-lx_cal_set_count(unsigned n)
-{
-	lx_cal_n = n < 8 ? n : 8;
-}
-
-unsigned
-lx_os_cal_segments(uint64_t *pa, uint32_t *size, uint32_t *type, unsigned max)
-{
-	unsigned n = lx_cal_n < max ? lx_cal_n : max;
-
-	for (unsigned i = 0; i < n; i++) {
-		pa[i] = lx_cal_pa[i];
-		size[i] = lx_cal_size[i];
-		type[i] = lx_cal_type[i];
+	if (size != 0) {
+		text[0] = '\0';
 	}
-	return n;
+	return 0;
 }
 
-/* mdsum 14.131: the phase-1 type-4 (CALDB) segment: the mission boot must reuse this memory. */
-static uint64_t lx_cal_t4_pa;
-static uint32_t lx_cal_t4_size;
-static int lx_cal_t4_valid;
-
-void
-lx_cal_type4_save(uint64_t pa, uint32_t size)
+static int
+annibale_wifi_rings_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
 {
-	lx_cal_t4_pa = pa;
-	lx_cal_t4_size = size;
-	lx_cal_t4_valid = 1;
+	char text[352];
+	int length = lx_ring_report(text, sizeof(text));
+
+	return SYSCTL_OUT(req, text, MIN((size_t)length + 1, sizeof(text)));
 }
 
-int
-lx_os_cal_type4(uint64_t *pa, uint32_t *size)
+SYSCTL_PROC(_kern_annibale, OID_AUTO, wifi_rings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, annibale_wifi_rings_sysctl, "A", "Wi-Fi ring scans and data path work by wake source");
+
+static int
+annibale_wifi_msi_status_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
 {
-	if (pa != NULL)
-		*pa = lx_cal_t4_pa;
-	if (size != NULL)
-		*size = lx_cal_t4_size;
-	return lx_cal_t4_valid;
-}
-
-/* miro 14.131: phase-1 type-4 (CALDB) content, so the driver can copy it into its own mapped segment. */
-static uint8_t *lx_cal_t4_va;
-static uint32_t lx_cal_t4_len;
-static uint32_t lx_cal_t4_sum;
-static int lx_cal_t4_sum_valid;
-
-void
-lx_cal_type4_va_save(uint8_t *va, uint32_t len)
-{
-	lx_cal_t4_va = va;
-	lx_cal_t4_len = len;
-}
-
-void
-lx_cal_type4_sum_save(uint32_t sum)
-{
-	lx_cal_t4_sum = sum;
-	lx_cal_t4_sum_valid = 1;
-}
-
-void *
-lx_os_cal_t4_src(uint32_t *len)
-{
-	if (len != NULL)
-		*len = lx_cal_t4_len;
-	return lx_cal_t4_va;
-}
-
-int
-lx_os_cal_t4_sum(uint32_t *sum)
-{
-	if (sum != NULL)
-		*sum = lx_cal_t4_sum;
-	return lx_cal_t4_sum_valid;
-}
-
-/* handoff 14.203: the driver's CAP resp TLV 0x22 PMU voltage votes -> AOP OL-CPR PDC messages. */
-int
-lx_os_apply_ol_cpr(const void *params, unsigned int count)
-{
-	return mhi_pcie_power_apply_ol_cpr(params, count);
-}
-
-/* miro 14.134: the driver's phase-1 (HOST_DDR/type1) segment, kept so the kernel can dump it at
- * several points after the firmware has run. */
-static void *lx_t1_va;
-static uint64_t lx_t1_pa;
-static uint32_t lx_t1_len;
-
-void
-lx_os_t1_store(void *va, uint64_t pa, uint32_t len)
-{
-	lx_t1_va = va;
-	lx_t1_pa = pa;
-	lx_t1_len = len;
-}
-
-void
-lx_os_t1_dump(const char *tag)
-{
-	uint8_t *p = (uint8_t *)lx_t1_va;
-	uint32_t n = lx_t1_len < 4096 ? lx_t1_len : 4096;
-	uint32_t nz = 0, sum = 0;
-
-	if (p == NULL || n == 0) {
-		printf("pcidump %s: no type1 segment stored\n", tag);
-		return;
+	uint32_t enabled = 0;
+	if (!PE_parse_boot_argn("wifi_msi_probe", &enabled, sizeof(enabled)) || enabled != 1) {
+		return EACCES;
 	}
-	for (uint32_t i = 0; i < n; i++)
-		if (p[i])
-			nz++;
-	for (uint32_t off = 0; off + 4 <= n; off += 4) {
-		uint32_t v;
-
-		memcpy(&v, p + off, 4);
-		sum += v;
+	if (!mhi_pcie_radio()) {
+		return ENXIO;
 	}
-	printf("pcidump %s type 1 paddr %#llx first4k %u nonzero %u sum32 %#x\n",
-	    tag, (unsigned long long)lx_t1_pa, n, nz, sum);
-	for (uint32_t off = 0; off < n; off += 32) {
-		uint32_t k = n - off < 32 ? n - off : 32;
-
-		printf("pcidump %s %04x:", tag, off);
-		for (uint32_t i = 0; i < k; i++)
-			printf(" %02x", p[off + i]);
-		printf("\n");
-	}
+	uint32_t status = mhi_pcie_msi_status(0);
+	return SYSCTL_OUT(req, &status, sizeof(status));
 }
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, wifi_msi_status, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, annibale_wifi_msi_status_sysctl, "IU", "PCIe RC0 MSI group 0 latched status");
+
+static int
+annibale_wifi_msi_route_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	uint32_t enabled = 0;
+	if (!PE_parse_boot_argn("wifi_msi_probe", &enabled, sizeof(enabled)) || enabled != 1) {
+		return EACCES;
+	}
+	char text[472];
+	int length = mhi_pcie_msi_report(text, sizeof(text));
+	return length < 0 ? ENXIO : SYSCTL_OUT(req, text, MIN((size_t)length + 1, sizeof(text)));
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, wifi_msi_route, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, annibale_wifi_msi_route_sysctl, "A", "PCIe RC0 MSI and GIC state");

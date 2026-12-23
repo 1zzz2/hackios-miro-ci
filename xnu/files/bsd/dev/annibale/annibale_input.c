@@ -108,15 +108,6 @@ extern void loader_log_line(const char *line);
  */
 void annibale_tl(const char *format, ...) __printflike(1, 2);
 
-/*
- * tl_quiet=0 brings every tl: line back (thread dumps, camera frames, milestones, cpufreq levels,
- * and the say lines that are still let through). The default, 1, keeps them out of the log:
- * loader_log_line() takes loader_log_lock with interrupts off and copies a line character by
- * character, so a talkative driver costs the compositor frames. Read on first use rather than from
- * a constructor: this is a kernel, and annibale_tl() is reached from many call sites.
- */
-static int tl_quiet = -1;
-
 void
 annibale_tl(const char *format, ...)
 {
@@ -124,13 +115,6 @@ annibale_tl(const char *format, ...)
 	va_list list;
 	int length;
 
-	if (tl_quiet < 0) {
-		tl_quiet = 1;
-		PE_parse_boot_argn("tl_quiet", &tl_quiet, sizeof(tl_quiet));
-	}
-	if (tl_quiet != 0) {
-		return;
-	}
 	va_start(list, format);
 	length = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
@@ -199,16 +183,19 @@ static uint32_t touch_head, touch_tail;        /* read from head, add at tail */
 static uint64_t screen_touched;                 /* mach_absolute_time() of the last finger sample, buttons not counted */
 
 /*
- * The way out when nothing else is at hand: five fingers held on the screen for a second and a
- * half end the run -- control goes back to the loader, as when loader_return_after expires.
- * Only a driver's fingers count, not samples a program writes to the device.
+ * The way back to the loader for a person at a computer: five fingers held on the screen for a
+ * second and a half end the run, and the loader then waits in Fastboot until the person or the
+ * computer restarts the phone. Without a computer on USB the gesture does nothing: the loader
+ * would have nobody to serve, and a game held with five fingers must not end the run. Only a
+ * driver's fingers count, not samples a program writes to the device.
  */
 #define EXIT_FINGERS    5
 #define EXIT_HOLD_MS    1500
 
-extern void loader_return(void);
+extern void loader_return_by_gesture(void);
 extern void annibale_var_save_on_return(void);
 extern void annibale_wifi_stop(void);
+extern bool annibale_usb_host_attached(uint32_t *link);
 
 static thread_call_t exit_call;
 static uint32_t fingers_down;           /* one bit for each finger a driver says is down */
@@ -216,10 +203,17 @@ static uint32_t fingers_down;           /* one bit for each finger a driver says
 static void
 exit_hold_elapsed(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
+	uint32_t link;
+
+	if (!annibale_usb_host_attached(&link)) {
+		printf("\n--- %d fingers held on the screen for %d ms: no computer on USB (link state %u), the run goes on ---\n",
+		    EXIT_FINGERS, EXIT_HOLD_MS, link);
+		return;
+	}
 	printf("\n--- %d fingers held on the screen for %d ms: back to the loader ---\n", EXIT_FINGERS, EXIT_HOLD_MS);
 	annibale_var_save_on_return();
 	annibale_wifi_stop();
-	loader_return();
+	loader_return_by_gesture();
 }
 
 /* With touch_lock held. */
@@ -433,7 +427,6 @@ annibale_input_init(void)
 	}
 	annibale_virtio_input_init();
 	annibale_goodix_init();
-	annibale_fts_init();
 	annibale_ufs_init();
 	annibale_net_init();
 	annibale_bt_probe_init();

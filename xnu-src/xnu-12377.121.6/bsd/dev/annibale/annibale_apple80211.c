@@ -40,6 +40,7 @@
 #include <sys/kernel.h>
 #include <sys/proc.h>
 #include <sys/annibale_input.h>
+#include <sys/annibale_lx.h>
 #include <sys/annibale_net.h>
 #include <sys/annibale_sta.h>
 #include <sys/sockio.h>
@@ -73,9 +74,14 @@ type_name(int32_t type)
 		{ 44, "HARDWARE_VERSION" }, { 46, "RSN_IE" }, { 47, "BACKGROUND_SCAN" }, { 48, "AP_IE_LIST" }, { 49, "STATS" },
 		{ 50, "ASSOCIATION_STATUS" }, { 51, "COUNTRY_CODE" }, { 54, "RADIO_INFO" }, { 57, "MCS" }, { 66, "MCS_INDEX_SET" },
 		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
-		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
-		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
-		{ 564, "EVENT_FILTER" },
+		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" },
+		{ 96, "VIRTUAL_IF_ROLE" }, { 97, "VIRTUAL_IF_PARENT" }, { 103, "CURRENT_NETWORK" },
+		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 115, "POWER_DEBUG_INFO" },
+		{ 117, "AWDL_SYNC_ENABLED" }, { 120, "AWDL_PEER_SERVICE_REQUEST" },
+		{ 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
+		{ 389, "USERSPACE_P2P_OPTIONS" }, { 415, "POST_PRESENCE_DONE" }, { 423, "COUNTRY_BAND_SUPPORT" },
+		{ 450, "GATEWAY_ADDRESS" }, { 482, "INTERFACE_SETTING" },
+		{ 564, "EVENT_FILTER" }, { 566, "HAS_BATTERY" },
 	};
 
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -404,17 +410,20 @@ get(struct apple80211req *request)
 	}
 	case 12: {
 		/*
-		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the 13 bytes are the
+		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the 21 bytes are the
 		 * bits alone, from the first (the framework hands in a buffer that begins after the old
 		 * header's version word). AES, AES-CCM, power management, short slot and preamble, WPA2, WME,
 		 * short guard interval at 20 MHz. Read wrong, the framework sees no WPA2 and builds no join
 		 * for a WPA2 network ("Unable to join").
 		 */
-		uint8_t bits[13] = { 0 };
+		uint8_t bits[21] = { 0 };         /* 23G90 accepts indices 0..167, including AWDL at 32 */
 		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
+		}
+		if (lx_os_awdl_address()) {
+			bits[32 / 8] |= 1;
 		}
 		return give(request, bits, sizeof(bits));
 	}
@@ -437,7 +446,7 @@ get(struct apple80211req *request)
 		request->req_val = 1;
 		return 0;
 	case 51: {                              /* COUNTRY_CODE */
-		static const char cc[4] = "CN";
+		static const char cc[4] = ANNIBALE_STA_COUNTRY;
 
 		return give(request, cc, sizeof(cc));
 	}
@@ -1070,14 +1079,16 @@ annibale_apple80211_event(enum annibale_sta_event event, int status)
 /*
  * How often each kind of request came and how it fared: said when the run ends, because the
  * lines said along the way can be lost with the middle of a long log.
+ * Reserve the first entry for ASSOCIATE so a late join still counts when the table is full.
+ * A zero count means no main-interface set 20 reached note(), even if the station rejoined on its own.
  */
 static struct {
 	int32_t type;
 	bool set;
 	unsigned times, answered;
 	int last_error;
-} kinds[96];
-static unsigned kind_count;
+} kinds[1 + 96] = { { .type = 20, .set = true } };
+static unsigned kind_count = 1;
 
 static void
 note(const struct apple80211req *request, bool is_set, int error)
@@ -1118,7 +1129,7 @@ annibale_apple80211_summary(void)
 
 /* An Apple80211 request for the radio's interface, from the process that is running now. */
 errno_t
-annibale_apple80211_ioctl(u_long command, void *data)
+annibale_apple80211_ioctl(u_long command, void *data, bool awdl)
 {
 	static unsigned said;
 	struct apple80211req *request = data;
@@ -1130,8 +1141,36 @@ annibale_apple80211_ioctl(u_long command, void *data)
 		return EOPNOTSUPP;
 	}
 	proc_selfname(who, sizeof(who));
-	error = is_set ? set(request, what, sizeof(what)) : get(request);
-	note(request, is_set, error);
+	if (awdl) {
+		/* A virtual interface must never proxy a join or power request to en0. */
+		error = EOPNOTSUPP;
+		if (!is_set && request->req_type == 96) {
+			uint32_t role = 6;
+			request->req_val = (int32_t)role;
+			error = give(request, &role, sizeof(role));
+		} else if (!is_set && request->req_type == 97) {
+			static const char parent[16] = "en0";
+			error = request->req_len < 4 ? EINVAL : give(request, parent, sizeof(parent));
+		} else if (!is_set && request->req_type == 117) {
+			uint32_t sync[3] = { 1, 0, AnnibaleAWDLRole() != 0 };
+			request->req_val = (int32_t)sync[2];
+			error = give(request, sync, sizeof(sync));
+		} else if (!is_set && request->req_type == 134) {
+			uint32_t state[6] = { 1, AnnibaleAWDLRole() };
+			request->req_val = (int32_t)state[1];
+			error = give(request, state, sizeof(state));
+		} else if (is_set && request->req_type == 120) {
+			error = annibale_awdl_services(request->req_data, request->req_len);
+		} else if (is_set && request->req_type == 415) {
+			error = annibale_awdl_presence(request->req_data, request->req_len);
+		} else if (!is_set && (request->req_type == 12 || request->req_type == 19)) {
+			error = get(request);
+		}
+		strlcpy(what, " on awdl0", sizeof(what));
+	} else {
+		error = is_set ? set(request, what, sizeof(what)) : get(request);
+		note(request, is_set, error);
+	}
 	/* (a request that is repeated for ever is said a few hundred times) */
 	if (said < 800) {
 		said++;

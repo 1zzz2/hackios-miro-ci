@@ -530,15 +530,7 @@ ufs_native_map(bool all_units)
 		if (!all_units && (darwin == BLOCK_MAX_PARTS || ufs_page->part[darwin].unit != e->unit)) {
 			continue;
 		}
-		if (e->block_size != 4096) {
-			/* (miro) the loader also lists a 512-byte-block unit without a GPT.  It is not
-			 * one of the units this map can use; skip it instead of losing every unit. */
-			printf("ufs: native: %s: skipped for the unit map (block size %u)\n", e->name, e->block_size);
-			if (all_units) continue;
-			good = false;
-			break;
-		}
-		if (ufs_read_mailbox(i, 4096, theirs + n * 4096, 4096) != 0 ||
+		if (e->block_size != 4096 || ufs_read_mailbox(i, 4096, theirs + n * 4096, 4096) != 0 ||
 		    memcmp(theirs + n * 4096, "EFI PART", 8) != 0) {
 			printf("ufs: native: %s: no GPT header to know it by (block size %u)\n", e->name, e->block_size);
 			good = false;

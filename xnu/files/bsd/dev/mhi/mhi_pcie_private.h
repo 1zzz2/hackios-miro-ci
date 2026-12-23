@@ -26,36 +26,9 @@ void mhi_pcie_pause(const char *what);
 bool mhi_pcie_power_up(const struct mhi_pcie_windows *windows);
 bool mhi_pcie_firmware(const struct mhi_pcie_card *card);
 bool mhi_pcie_ipcr(void);
-void mhi_pcie_ipcr_pause(bool pause);
-void mhi_pcie_ipcr_offline_set(bool offline);
 void *mhi_pcie_dma_alloc(uint64_t bytes, uint64_t *pa);
 void mhi_pcie_wlfw(void);
-bool mhi_pcie_mhi_restart(void);
-bool mhi_pcie_cold_boot_cycle(void);
-bool mhi_pcie_attach_driver_inplace(void);  /* Route B in place: the driver attaches to the mission firmware */
-bool mhi_pcie_handoff_to_driver(void);
-void mhi_pcie_dma_reset_for_handoff(void);  /* Route B: after the kernel calibration, the driver gets the card */  /* phase 2 of the cold-boot calibration: WLAN power cycle + second boot */
-void mhi_pcie_power_down(void);       /* the rails and pins off, the votes supplies_on placed */   /* the second MHI session of the cold-boot calibration */
-/* handoff 14.203: apply the firmware's OL-CPR PMU voltage votes (QMI CAP resp TLV 0x22) through AOP:
- * params points to an array of { char pin[32]; u32 wake_valid, wake, sleep_valid, sleep; } */
-int mhi_pcie_power_apply_ol_cpr(const void *params, unsigned int count);
-void *mhi_pcie_fw_dma_alloc(uint64_t bytes, uint64_t *pa);
-bool mhi_pcie_fw_dma_window(uint64_t *pa, uint64_t *size);
-
-/*
- * What respond_memory() handed the firmware, kept so a dump can read it back (pcie_rddm=5): the
- * card's own trace sinks (etr_ddr, etr_sram) are not in the RDDM directory, so the RDDM buffer
- * never carries them; if the trace went to DDR at all it went into one of these.
- */
-#define MHI_FW_SEGS 8
-struct mhi_fw_segment {
-	vm_offset_t va;
-	uint64_t pa;
-	uint32_t size, type;
-};
-unsigned mhi_pcie_fw_segments(struct mhi_fw_segment *out, unsigned max);
 void mhi_pcie_wake(void);
-void mhi_pcie_trace_calibration_start(void);
 /* boot-arg bt=N: the chip's Bluetooth half over SE14 in a thread of its own (annibale_bt_hci.c), once powered */
 void annibale_bt_start(void);
 void annibale_bt_ios_early(void);
@@ -67,6 +40,7 @@ void *mhi_pcie_radio_memory(uint64_t bytes, uint64_t *pa);      /* pages below 4
 bool mhi_pcie_radio_registers(uint64_t *pa, uint64_t *size);    /* BAR0 */
 const uint8_t *mhi_pcie_radio_file(const char *name, uint64_t *size);   /* by Linux's name for it */
 uint32_t mhi_pcie_msi_status(unsigned g);                       /* RC0 DesignWare MSI status register */
+int mhi_pcie_msi_report(char *text, unsigned size);             /* Read-only RC0 and GIC snapshot */
 void mhi_pcie_msi_ack(unsigned g, uint32_t mask);                /* W1C clear MSI interrupt status */
 
 static inline uint32_t

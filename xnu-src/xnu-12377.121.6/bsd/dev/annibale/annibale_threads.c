@@ -38,8 +38,6 @@
 #include <kern/kalloc.h>
 #include <mach/mach_time.h>
 #include <kern/clock.h>
-#include <kern/thread.h>
-#include <kern/startup.h>
 #include <kern/locks.h>
 #include <vm/vm_kern.h>
 #include <pexpert/pexpert.h>
@@ -63,6 +61,8 @@ uint64_t loader_live_inbox(const char **data, uint64_t *len);  /* the same */
 int psci_smp_report(char *buf, size_t size);                  /* osfmk/arm64/psci_smp.c */
 int psci_smp_prof_report(char *buf, size_t size);             /* the same */
 void gic_v3_prof_control(bool on, int only_pid);              /* osfmk/arm64/gic_v3_irq.c */
+int gic_v3_lpi_report(char *text, size_t size);               /* the same */
+kern_return_t gic_v3_its_queue_test(void);                    /* the same */
 
 /*
  * fill_procregioninfo* hands the vnode over as a bare address because it cannot hold a reference
@@ -554,6 +554,46 @@ annibale_cpus_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 SYSCTL_PROC(_kern_annibale, OID_AUTO, cpus, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, annibale_cpus_sysctl, "A", "per processor: signal word, interrupt, IPI, timer and WFE counts");
 
+static int
+annibale_gic_lpi_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char text[2048];
+	int n = gic_v3_lpi_report(text, sizeof(text));
+
+	return n < 0 ? ENXIO : SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, gic_lpi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, annibale_gic_lpi_sysctl, "A", "GIC distributor and redistributor LPI capabilities");
+
+static int
+annibale_gic_its_sync_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int value;
+	if (req->newptr == USER_ADDR_NULL) {
+		return EACCES;
+	}
+	int error = SYSCTL_IN(req, &value, sizeof(value));
+	if (error != 0 || value != 1) {
+		return error != 0 ? error : EINVAL;
+	}
+	switch (gic_v3_its_queue_test()) {
+	case KERN_SUCCESS:
+		return 0;
+	case KERN_NOT_SUPPORTED:
+		return ENOTSUP;
+	case KERN_RESOURCE_SHORTAGE:
+		return EBUSY;
+	default:
+		return EIO;
+	}
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, gic_its_sync, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED,
+    NULL, 0, annibale_gic_its_sync_sysctl, "I", "Run a one-shot virtual ITS command queue test");
+
 /*
  * kern.annibale.prof_on: 1 clears the interrupt-sampled profile and starts it, 0 stops it; a pid
  * written to kern.annibale.prof_pid first keeps that process's samples only (0: every process).
@@ -609,14 +649,7 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, prof, CTLTYPE_STRING | CTLFLAG_RD | CTLFLA
  * keep the processors busy run. At most ANNIBALE_SAY_PER_SECOND lines a second are printed and the
  * rest counted, so a library that says too much costs the log one line a second.
  */
-/*
- * 0: every say is dropped (++said > 0 is always true). This used to be 200, which let
- * libannibalemetal put 200 lines a second into the kernel log; on 2026-12-09 a six-minute run
- * logged 8,307 "annibalemetal[PID NAME]: ..." lines, each one a disabled-interrupt spin on
- * loader_log_lock in loader_log_line(), and scrolling stuttered. The WiFi work does not need
- * these lines; a boot argument cannot reach this, so the limit itself is the switch.
- */
-#define ANNIBALE_SAY_PER_SECOND  0
+#define ANNIBALE_SAY_PER_SECOND  200
 
 static int
 annibale_say_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
@@ -678,210 +711,3 @@ annibale_halt_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, halt, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, annibale_halt_sysctl, "I", "1: blank the panel, save /private/var and return to the loader");
-
-/*
- * net_ring_dbg=1: a frame channel from the host into the running kernel and back.
- *
- * The loader already leaves the host two doors into a running kernel (struct loader_live,
- * osfmk/arm64/loader_return.c): "oem push" puts the file the host downloads into loader_inbox and
- * then bumps inbox_seq, and "oem stage ADDRESS LENGTH" hands LENGTH bytes at a physical address to
- * "get_staged". This uses the pair as a frame channel: the host pushes XNF1 frames -- magic, seq,
- * payload length, flags, payload, crc32 -- into the inbox; the thread below checks each frame and
- * appends it unchanged to a contiguous buffer whose physical address and length go into the log,
- * so that the host stages the echoes back while the kernel runs. What the host compares is then
- * the bytes this kernel read, not a copy made anywhere else.
- *
- * The buffer is one kmem_alloc_contig piece because "oem stage" names a physical address and
- * copies nothing: the loader reads that memory from its own core, so what is published below is
- * first cleaned out of the data cache (dc cvac), the way loader_set_scanout_mode() publishes the
- * framebuffer. Nothing is allocated and no thread runs unless the boot argument asks for it.
- */
-#define XNFRAME_MAGIC       0x31464e58u   /* "XNF1" */
-#define XNFRAME_HDR         12u           /* magic, seq u32, len u16, flags u16 */
-#define XNFRAME_CRC         4u
-#define XNRING_MAGIC        0x31524e58u   /* "XNR1" */
-#define XNRING_MARKER       0x4b524d52474e58ULL   /* written last by every publish */
-#define XNRING_VERSION      1u
-#define XNRING_SIZE         (1ULL << 20)  /* one contiguous megabyte */
-#define XNRING_HDR          128u          /* the ring header, then the echoed frames */
-#define XNRING_LINE         64u           /* data cache line, for the clean below */
-#define XNRING_FRAMES_MAX   64u           /* frames taken from one pushed file */
-
-struct annibale_net_ring_header {
-	uint32_t magic;
-	uint32_t version;
-	uint64_t ring_pa;
-	uint64_t ring_len;
-	uint64_t pushes;                /* inbox_seq values this thread has seen */
-	uint64_t ok;                    /* frames checked and echoed */
-	uint64_t bad;                   /* pushed files with no sound frame in them */
-	uint64_t drops;                 /* inbox_seq values missed between two polls */
-	uint64_t inbox_seq;
-	uint64_t frame_seq;             /* seq of the last frame echoed */
-	uint64_t echoed_bytes;
-	uint64_t marker;
-	uint32_t echoed_frames;
-	uint32_t wraps;
-	uint32_t reserved[8];
-};
-_Static_assert(sizeof(struct annibale_net_ring_header) == XNRING_HDR, "the ring header is 128 bytes");
-_Static_assert(XNRING_SIZE >= (256ULL << 10), "the ring is at least 256 KiB");
-
-static TUNABLE(uint32_t, annibale_net_ring_on, "net_ring_dbg", 0);
-
-static vm_offset_t annibale_net_ring;             /* the ring: header, then echoed frames */
-static uint64_t annibale_net_ring_len;
-static uint64_t annibale_net_ring_pa;
-
-extern uint32_t crc32(uint32_t crc, const void *buf, size_t len);
-
-/* The loader reads the ring through its own mapping of the same memory, so the lines are written
- * back before the rings counters or bytes are allowed to say anything is there. */
-static void
-annibale_net_ring_clean(const void *at, uint64_t len)
-{
-	uintptr_t line = (uintptr_t)at & ~(uintptr_t)(XNRING_LINE - 1);
-	uintptr_t end = ((uintptr_t)at + len + XNRING_LINE - 1) & ~(uintptr_t)(XNRING_LINE - 1);
-
-	for (; line < end; line += XNRING_LINE) {
-		__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
-	}
-	__asm__ volatile ("dsb ish" ::: "memory");
-}
-
-/* One pushed file: every complete XNF1 frame at its start is checked and echoed. */
-static void
-annibale_net_ring_take(uint64_t seq, const char *data, uint64_t len, uint64_t prev_seq)
-{
-	struct annibale_net_ring_header *h = (struct annibale_net_ring_header *)(void *)(uintptr_t)annibale_net_ring;
-	char *ring = (char *)(uintptr_t)annibale_net_ring;
-	uint64_t off = 0;
-	unsigned echoed = 0;
-
-	h->pushes++;
-	if (prev_seq != 0 && seq > prev_seq + 1) {
-		h->drops += seq - prev_seq - 1;
-		printf("netring: missed %llu push(es) before %llu\n",
-		    (unsigned long long)(seq - prev_seq - 1), (unsigned long long)seq);
-	}
-	h->inbox_seq = seq;
-
-	while (len - off >= XNFRAME_HDR + XNFRAME_CRC) {
-		uint32_t magic, fseq, stored, crc;
-		uint16_t flen, flags;
-		uint64_t total;
-
-		memcpy(&magic, data + off + 0, sizeof(magic));
-		memcpy(&fseq, data + off + 4, sizeof(fseq));
-		memcpy(&flen, data + off + 8, sizeof(flen));
-		memcpy(&flags, data + off + 10, sizeof(flags));
-		if (magic != XNFRAME_MAGIC) {
-			if (echoed == 0) {
-				h->bad++;
-				printf("netring: push %llu len %llu: no XNF1 frame (magic %08x)\n",
-				    (unsigned long long)seq, (unsigned long long)len, magic);
-			}
-			break;
-		}
-		if (len - off - XNFRAME_HDR < (uint64_t)flen + XNFRAME_CRC) {
-			h->bad++;
-			printf("netring: push %llu frame %u: length %u past the end (%llu)\n",
-			    (unsigned long long)seq, fseq, (unsigned)flen, (unsigned long long)(len - off));
-			break;
-		}
-		total = XNFRAME_HDR + (uint64_t)flen + XNFRAME_CRC;
-		memcpy(&stored, data + off + XNFRAME_HDR + flen, sizeof(stored));
-		crc = crc32(0, data + off, (size_t)(XNFRAME_HDR + flen));
-		if (crc != stored) {
-			h->bad++;
-			printf("netring: push %llu frame %u: crc %08x, sent %08x\n",
-			    (unsigned long long)seq, fseq, crc, stored);
-			break;
-		}
-		if (h->echoed_bytes + total > annibale_net_ring_len - XNRING_HDR) {
-			h->echoed_bytes = 0;
-			h->wraps++;
-		}
-		if (total > annibale_net_ring_len - XNRING_HDR) {
-			h->bad++;
-			printf("netring: push %llu frame %u: %llu bytes do not fit the ring\n",
-			    (unsigned long long)seq, fseq, (unsigned long long)total);
-			break;
-		}
-		memcpy(ring + XNRING_HDR + h->echoed_bytes, data + off, (size_t)total);
-		annibale_net_ring_clean(ring + XNRING_HDR + h->echoed_bytes, total);
-		h->echoed_bytes += total;
-		h->echoed_frames++;
-		h->ok++;
-		h->frame_seq = fseq;
-		echoed++;
-		printf("netring: frame seq=%u len=%u flags=%u push=%llu ok=%llu\n",
-		    fseq, (unsigned)flen, (unsigned)flags, (unsigned long long)seq,
-		    (unsigned long long)h->ok);
-		off += total;
-		if (echoed >= XNRING_FRAMES_MAX) {
-			break;
-		}
-	}
-	h->marker = XNRING_MARKER;
-	annibale_net_ring_clean(h, sizeof(*h));
-}
-
-static void
-annibale_net_ring_thread(void *arg __unused, wait_result_t wait __unused)
-{
-	uint64_t last = 0;
-
-	printf("netring: watching the inbox (oem push)\n");
-	for (;;) {
-		const char *data;
-		uint64_t len;
-		uint64_t seq = loader_live_inbox(&data, &len);
-
-		if (seq != last) {
-			annibale_net_ring_take(seq, data, len, last);
-			last = seq;
-		}
-		delay(1000);   /* the host needs two fastboot commands per push, far longer than this */
-	}
-}
-
-/* boot-arg net_ring_dbg=1: take the ring and start watching the inbox. Called with the other
- * drivers from annibale_audio_init(), where memory still comes in large pieces. */
-void
-annibale_net_ring_init(void)
-{
-	struct annibale_net_ring_header *h;
-	thread_t thread;
-	kern_return_t kr;
-
-	if (annibale_net_ring_on == 0) {
-		return;
-	}
-	if (kmem_alloc_contig(kernel_map, &annibale_net_ring, XNRING_SIZE, PAGE_MASK, 0, 0,
-	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS ||
-	    annibale_net_ring == 0) {
-		printf("netring: no %llu KB in one piece\n", (unsigned long long)(XNRING_SIZE >> 10));
-		annibale_net_ring = 0;
-		return;
-	}
-	annibale_net_ring_len = XNRING_SIZE;
-	annibale_net_ring_pa = kvtophys(annibale_net_ring);
-	h = (struct annibale_net_ring_header *)(void *)(uintptr_t)annibale_net_ring;
-	h->magic = XNRING_MAGIC;
-	h->version = XNRING_VERSION;
-	h->ring_pa = annibale_net_ring_pa;
-	h->ring_len = annibale_net_ring_len;
-	h->marker = XNRING_MARKER;
-	annibale_net_ring_clean(h, sizeof(*h));
-	printf("netring: ring pa %llx len %llu hdr %u echoes %llx (net_ring_dbg=1)\n",
-	    (unsigned long long)annibale_net_ring_pa, (unsigned long long)annibale_net_ring_len,
-	    (unsigned)XNRING_HDR, (unsigned long long)(annibale_net_ring_pa + XNRING_HDR));
-	kr = kernel_thread_start(annibale_net_ring_thread, NULL, &thread);
-	if (kr != KERN_SUCCESS) {
-		printf("netring: no thread (%d)\n", kr);
-		return;
-	}
-	thread_deallocate(thread);
-}
-

@@ -16,6 +16,7 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
 #include <mach/mach_time.h>
+#include <os/atomic_private.h>
 #include <sys/annibale_audio.h>
 #include <sys/annibale_input.h>
 #include <sys/fcntl.h>
@@ -363,6 +364,7 @@ spmi_read_reg(struct spmi_peripheral *mod, uint8_t reg, uint8_t *val)
 }
 
 #include "annibale_battery_trace.inc"
+#include "annibale_battery_power.inc"
 
 /* Maps the SPMI arbiter's windows for the observer reads and finds the QBG and CHGR (the last channel of each). */
 static void
@@ -607,14 +609,7 @@ enum xm_charger_type {
  * that port gave up to 2.24 A at 4.63 V VBUS under 2500 mA (s2b). The charger's AICL takes the input
  * current down when VBUS falls to its threshold (MCA 0x2015, 4100 mV); in s2b it settled at 1900..2250 mA.
  */
-/*
- * A PD source that answers no PDO current (miro's desktop fast-charge port, 2026-12-09: type XM_PD,
- * VBUS 4.985 V, MCA 0x21011 = 0, and 500 mA here left the battery at -716 mA) still gives the 5 V
- * current its port allows; the charger's AICL (MCA 0x2015, 4400 mV) takes the input current down
- * when VBUS falls. The K90's macOS USB-A port gave 2.24 A at 4.63 V under 2500 mA (s2b), so ask
- * for as much as the SDP entry does and let AICL find the port's limit.
- */
-#define CHARGE_PD_NO_PDO_MA     2500    /* DEFAULT_PD_CURRENT_MA: PD without a PDO current */
+#define CHARGE_PD_NO_PDO_MA     500     /* DEFAULT_PD_CURRENT_MA: PD without a PDO current */
 
 struct charge_input {
 	uint16_t icl_ma, ichg_ma;
@@ -628,7 +623,7 @@ static const struct charge_input charge_inputs[XM_TYPES] = {
 	{ 1000, 1000 },         /* float */
 	{ 1500, 2000 }, { 1500, 2000 }, { 1500, 2000 }, { 1500, 2000 },        /* HVDCP2, 3, 3_B, 3P5 */
 	{ 1500, 2000 },         /* Type-C current */
-	{ 2500, 3000 }, { 2500, 3000 }, { 2500, 3000 },                        /* PD, PD_VERIFY, PPS */
+	{ 1600, 3000 }, { 1600, 3000 }, { 1600, 3000 },                        /* PD, PD_VERIFY, PPS */
 	{ 500, 500 },           /* 13: the default */
 	{ 500, 500 },           /* ACA: the default */
 	{ 1000, 1000 },         /* OCP */
@@ -775,7 +770,8 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 	 * VBUS last and the charger's state before it: sample() reads them right after this returns, and
 	 * adsp_pmic_glink_tx() takes the answers in
 	 */
-	for (unsigned i = battery_trace ? MCA_KEPT : MCA_POLLED; i-- > 0;) {
+	unsigned queries = os_atomic_load(&battery_power_capture, relaxed) ? MCA_IBUS + 1 : MCA_POLLED;
+	for (unsigned i = battery_trace ? MCA_KEPT : queries; i-- > 0;) {
 		pmic_glink_mca_send(BATTMGR_OP_BAT_INFO, mca_kept[i], 0);
 	}
 }
@@ -837,6 +833,27 @@ static bool
 usb_host_link(uint32_t dctl, uint32_t dsts)
 {
 	return (dctl & (1u << 31)) != 0 && ((dsts >> 18) & 0x0fu) == 0;
+}
+
+/*
+ * Whether a computer is on the USB link now, by the controller's own registers as above; the
+ * loader's record of the cable can be older than the run. *link gets DSTS.USBLNKST, or 0xff
+ * when the controller is not mapped (battery=0): then nothing can be told, and true is answered.
+ */
+bool annibale_usb_host_attached(uint32_t *link);
+
+bool
+annibale_usb_host_attached(uint32_t *link)
+{
+	if (dwc3_dev == 0) {
+		*link = 0xff;
+		return true;
+	}
+	uint32_t dctl = *(volatile uint32_t *)(dwc3_dev + 0x704);
+	uint32_t dsts = *(volatile uint32_t *)(dwc3_dev + 0x70c);
+
+	*link = (dsts >> 18) & 0x0fu;
+	return usb_host_link(dctl, dsts);
 }
 
 /*
@@ -1058,6 +1075,9 @@ sample(void)
 	state.design_uah = values[6] * 1000;
 	state.cycles = values[7];
 	annibale_battery_report(&state);
+	if (os_atomic_load(&battery_power_capture, relaxed)) {
+		battery_power_sample(asked, values[0], &state);
+	}
 	battery_trace_sample(values, traced_ok ? traced : NULL, &state, vbus_now ? 2 : vbus_known, dctl, dsts);
 	int magnitude = state.temperature_hundredths < 0 ? -state.temperature_hundredths : state.temperature_hundredths;
 	printf("battery: BQ27Z561 SOC=%u%% V=%u mV I=%d mA T=%s%d.%02d C\n", values[0], values[1],

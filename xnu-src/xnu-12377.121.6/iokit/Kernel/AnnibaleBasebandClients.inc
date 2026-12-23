@@ -44,6 +44,8 @@ class AppleBasebandPCIUserClient : public IOUserClient
 	OSDeclareDefaultStructors(AppleBasebandPCIUserClient);
 	task_t fTask;
 	uint32_t fChannel;
+	uint64_t fReadEpoch;               /* cancels this connection's reads while another opener remains */
+	bool fOpen;                        /* this client holds the channel open (bb_lock) */
 public:
 	virtual bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -51,7 +53,7 @@ public:
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
 	    OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
 private:
-	void closeChannel(void);
+	void cancelReads(bool close);
 	IOReturn write(IOExternalMethodArguments *args);
 	IOReturn read(IOExternalMethodArguments *args);
 	IOReturn readRegister(IOExternalMethodArguments *args);
@@ -74,25 +76,39 @@ AppleBasebandPCIUserClient::start(IOService *provider)
 		return false;
 	}
 	fChannel = interface->channel();
+	fReadEpoch = 0;
+	fOpen = false;
 	return true;
 }
 
 void
-AppleBasebandPCIUserClient::closeChannel(void)
+AppleBasebandPCIUserClient::cancelReads(bool close)
 {
-	bb_abort_reads(fChannel, this, kIOReturnAborted);
+	bb_channel *ch = &bb_ch[fChannel];
+	bb_read ended[BB_READS];
+	bool last = false;
+
 	IOLockLock(bb_lock);
-	if (bb_ch[fChannel].owner == this) {
-		bb_ch[fChannel].owner = NULL;
-		IOLockWakeup(bb_lock, &bb_ch[fChannel], false);
+	fReadEpoch++;
+	if (close && fOpen) {
+		fOpen = false;
+		if (--ch->openers == 0) {
+			ch->read_epoch++;
+			last = true;
+		}
 	}
+	uint32_t n = bb_detach_reads(ch, last ? NULL : this, ended);
+	IOLockWakeup(bb_lock, ch, false);
 	IOLockUnlock(bb_lock);
+	for (uint32_t i = 0; i < n; i++) {
+		bb_finish_read(&ended[i], kIOReturnAborted, NULL, 0);
+	}
 }
 
 IOReturn
 AppleBasebandPCIUserClient::clientClose(void)
 {
-	closeChannel();
+	cancelReads(true);
 	terminate();
 	return kIOReturnSuccess;
 }
@@ -116,8 +132,11 @@ AppleBasebandPCIUserClient::write(IOExternalMethodArguments *args)
 		return kIOReturnBadArgument;
 	}
 	IOLockLock(bb_lock);
-	bb_host_write(fChannel, copy, len);
+	bool completed = bb_host_write(fChannel, copy, len);
 	IOLockUnlock(bb_lock);
+	if (completed) {
+		bb_sahara_stage_complete();
+	}
 	IOFreeData(copy, len);
 	if (bb_is_async(args)) {
 		bb_reply(args, kIOReturnSuccess, 1, len);
@@ -129,16 +148,31 @@ IOReturn
 AppleBasebandPCIUserClient::read(IOExternalMethodArguments *args)
 {
 	bb_channel *ch = &bb_ch[fChannel];
-	IOReturn result;
-	uint64_t deadline = 0;
-	int waited = THREAD_AWAKENED;
-	bb_frame frame;
+
+	IOLockLock(bb_lock);
+	/*
+	 * The stock read path (0xFFFFFE000875EE3C) checks whether the channel is open
+	 * and the client is live. It does not require the reader to be the opener.
+	 */
+	if (ch->openers == 0) {
+		if (ch->rd_notopen++ < 8u) {
+			IOLog("annibale-bb: %s read rejected: channel not open\n", bbb_channels[fChannel].name);
+		}
+		IOLockUnlock(bb_lock);
+		return kIOReturnNotOpen;
+	}
+	/* Close or abort can run while a read sleeps or prepares user memory. */
+	const uint64_t epoch = ch->read_epoch;
+	const uint64_t clientEpoch = fReadEpoch;
 
 	if (bb_is_async(args)) {
+		IOLockUnlock(bb_lock);
 		bb_read r;
-		bool queued;
 
 		if (args->scalarInputCount < 2 || args->scalarInput[1] == 0 || args->scalarInput[1] > BB_FRAME_MAX) {
+			IOLockLock(bb_lock);
+			ch->rd_badarg++;
+			IOLockUnlock(bb_lock);
 			return kIOReturnBadArgument;
 		}
 		memset(&r, 0, sizeof(r));
@@ -148,37 +182,59 @@ AppleBasebandPCIUserClient::read(IOExternalMethodArguments *args)
 		r.memory = IOMemoryDescriptor::withAddressRange(args->scalarInput[0], r.len, kIODirectionIn, fTask);
 		if (r.memory == NULL || r.memory->prepare() != kIOReturnSuccess) {
 			OSSafeReleaseNULL(r.memory);
+			IOLockLock(bb_lock);
+			ch->rd_vm++;
+			IOLockUnlock(bb_lock);
 			return kIOReturnVMError;
 		}
 		IOLockLock(bb_lock);
-		queued = ch->reads_waiting < BB_READS;
-		if (queued) {
+		IOReturn result = kIOReturnSuccess;
+		if (ch->read_epoch != epoch || fReadEpoch != clientEpoch) {
+			result = kIOReturnAborted;
+			ch->rd_aborted++;
+		} else if (ch->reads_waiting == BB_READS) {
+			result = kIOReturnNoResources;
+			ch->rd_nores++;
+		} else {
 			ch->reads[ch->reads_waiting++] = r;
+			ch->reads_posted++;
 			if (ch->count != 0) {
 				thread_call_enter(bb_complete_call);
 			}
 		}
 		IOLockUnlock(bb_lock);
-		if (!queued) {
+		if (result != kIOReturnSuccess) {
 			r.memory->complete();
 			r.memory->release();
-			return kIOReturnNoResources;
 		}
-		return kIOReturnSuccess;
+		return result;
 	}
-	/* synchronous: the next frame, waiting up to BB_SYNC_READ_SECONDS or until the channel is closed */
+	uint64_t deadline = 0;
+	int waited = THREAD_AWAKENED;
+
+	if (fChannel == BBB_SAHARA) {
+		ch->sync_reads++;
+	}
 	clock_interval_to_deadline(BB_SYNC_READ_SECONDS, kSecondScale, &deadline);
-	IOLockLock(bb_lock);
-	while (ch->count == 0 && ch->owner == this && waited == THREAD_AWAKENED) {
+	while (ch->read_epoch == epoch && fReadEpoch == clientEpoch && !bb_frame_ready(fChannel) && waited == THREAD_AWAKENED) {
 		waited = IOLockSleepDeadline(bb_lock, ch, deadline, THREAD_INTERRUPTIBLE);
 	}
-	frame = bb_pop(fChannel);
+	if (ch->read_epoch != epoch || fReadEpoch != clientEpoch) {
+		IOLockUnlock(bb_lock);
+		return kIOReturnAborted;
+	}
+	bb_frame frame = bb_pop(fChannel);
 	IOLockUnlock(bb_lock);
 	if (frame.data == NULL) {
 		return waited == THREAD_TIMED_OUT ? kIOReturnTimeout : kIOReturnAborted;
 	}
-	result = bb_copy_out(args, frame.data, frame.len);
+	IOReturn result = bb_copy_out(args, frame.data, frame.len);
 	IOFreeData(frame.data, frame.len);
+	if (result == kIOReturnSuccess && fChannel == BBB_SAHARA) {
+		IOLockLock(bb_lock);
+		ch->reads_completed++;
+		IOLockUnlock(bb_lock);
+	}
 	return result;
 }
 
@@ -221,21 +277,26 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 	switch (selector) {
 	case BBB_IF_OPEN: {
 		bb_channel *ch = &bb_ch[fChannel];
-		bool free_channel;
 
 		IOLockLock(bb_lock);
-		free_channel = ch->owner == NULL || ch->owner == this;
-		if (free_channel) {
-			ch->owner = this;
+		/* Only the first opener of a fresh exchange queues a new Hello. */
+		if (!fOpen) {
+			fOpen = true;
+			if (ch->openers++ == 0 && fChannel == BBB_SAHARA) {
+				bb_sahara_open(fChannel);
+			}
+			if (ch->openers > ch->peak_openers) {
+				ch->peak_openers = ch->openers;
+			}
 			if (ch->opens++ == 0) {
 				IOLog("annibale-bb: %s opened\n", bbb_channels[fChannel].name);
 			}
 		}
 		IOLockUnlock(bb_lock);
-		return free_channel ? kIOReturnSuccess : kIOReturnExclusiveAccess;
+		return kIOReturnSuccess;
 	}
 	case BBB_IF_CLOSE:
-		closeChannel();
+		cancelReads(true);
 		return kIOReturnSuccess;
 	case BBB_IF_WRITE:
 		return write(args);
@@ -249,6 +310,9 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 		bb_images++;
 		IOLockUnlock(bb_lock);
 		IOLog("annibale-bb: %s sendImage %llu bytes taken and dropped\n", bbb_channels[fChannel].name, len);
+		if (fChannel == BBB_PBL) {
+			bb_enter_sbl();   /* first-stage push complete: PBL->SBL, publish sahara */
+		}
 		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
 			args->scalarOutput[i] = 0;
 		}
@@ -260,12 +324,27 @@ AppleBasebandPCIUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
 	case BBB_IF_READ_REGISTER:
 		return readRegister(args);
 	case BBB_IF_ABORT_CHANNEL:
-		bb_abort_reads(fChannel, this, kIOReturnAborted);
+		cancelReads(false);
 		if (bb_is_async(args)) {
 			bb_reply(args, kIOReturnSuccess, 0);
 		}
 		return kIOReturnSuccess;
 	case BBB_IF_START_CHANNEL:
+		IOLockLock(bb_lock);
+		bb_ch[fChannel].start_calls++;
+		IOLockUnlock(bb_lock);
+		if (bb_is_async(args)) {
+			IOReturn result = bb_reply(args, kIOReturnSuccess, 0);
+			if (result != kIOReturnSuccess) {
+				/* MIG releases the request's wake-port right on error. */
+				IOLockLock(bb_lock);
+				bb_ch[fChannel].start_errors++;
+				IOLockUnlock(bb_lock);
+				return result;
+			}
+			releaseAsyncReference64(args->asyncReference);
+		}
+		return kIOReturnSuccess;
 	case BBB_IF_UNMAP_MEMORY:
 	case BBB_IF_DEREGISTER_TIME_EVENT:
 		if (bb_is_async(args)) {
@@ -403,6 +482,12 @@ AppleBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	IOLockLock(bb_lock);
 	result = bbb_control_call(&bb_board, selector, args->scalarInput, args->scalarInputCount, out, &nout);
 	IOLockUnlock(bb_lock);
+	if (result == BBB_OK && (selector == BBB_SEL_RESET || selector == BBB_SEL_POWERCYCLE ||
+	    (selector == BBB_SEL_POWER && args->scalarInputCount > 0 && args->scalarInput[0] != 0))) {
+		IOLockLock(bb_lock);
+		bb_appender.pdp_blocked_mask = 0;
+		IOLockUnlock(bb_lock);
+	}
 	if (result != BBB_OK) {
 		IOLog("annibale-bb: AppleBaseband selector %u (%u in, %u out) -> 0x%x\n", selector, args->scalarInputCount,
 		    args->scalarOutputCount, result);
@@ -416,8 +501,8 @@ AppleBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 
 /* ------------------------------------------------------------------ the data plane's services (M3) */
 
-/* There is no data path yet: every AppleIPAppender method answers unsupported, and the first call of each is logged with its
- * shape, which is what M3 implements against. */
+/* The 21 AppleIPAppender selectors keep plain state (AnnibaleBaseband.cpp); pdp_blocked_mask is the one field
+ * the data plane consumes, through annibale_bb_pdp_is_blocked() in annibale_ipa.c. */
 class AppleIPAppender : public IOService
 {
 	OSDeclareDefaultStructors(AppleIPAppender);
@@ -441,23 +526,276 @@ AppleIPAppenderUserClient::clientClose(void)
 	return kIOReturnSuccess;
 }
 
+/* appender-impl-begin */
+static bool
+bb_appender_is_async(const IOExternalMethodArguments *args)
+{
+	return args != NULL && args->asyncWakePort != MACH_PORT_NULL && args->asyncReference != NULL;
+}
+
+static void
+bb_appender_copy_async_ref(OSAsyncReference64 dst, const IOExternalMethodArguments *args)
+{
+	uint32_t n;
+
+	memset(dst, 0, sizeof(OSAsyncReference64));
+	if (args == NULL || args->asyncReference == NULL) {
+		return;
+	}
+	n = args->asyncReferenceCount;
+	if (n > kOSAsyncRef64Count) {
+		n = kOSAsyncRef64Count;
+	}
+	memcpy(dst, args->asyncReference, sizeof(io_user_reference_t) * n);
+}
+
+static IOReturn
+bb_appender_zero_struct_out(IOExternalMethodArguments *args)
+{
+	if (args->structureOutputDescriptor != NULL) {
+		IOMemoryDescriptor *mem = args->structureOutputDescriptor;
+		uint64_t raw_len = mem->getLength();
+		uint8_t *zero;
+		uint32_t len;
+		IOReturn ret;
+
+		if (raw_len > BB_FRAME_MAX) {
+			return kIOReturnBadArgument;
+		}
+		len = (uint32_t)raw_len;
+		zero = len != 0 ? (uint8_t *)IOMallocData(len) : NULL;
+		if (zero == NULL && len != 0) {
+			return kIOReturnNoMemory;
+		}
+		if (len != 0) {
+			memset(zero, 0, len);
+		}
+		ret = bb_copy_out(args, zero, len);
+		if (len != 0) {
+			IOFreeData(zero, len);
+		}
+		return ret;
+	}
+	if (args->structureOutput != NULL && args->structureOutputSize > 0) {
+		memset(args->structureOutput, 0, args->structureOutputSize);
+	}
+	return kIOReturnSuccess;
+}
+
+static IOReturn
+bb_appender_zero_mixed_out(IOExternalMethodArguments *args)
+{
+	IOReturn ret = bb_appender_zero_struct_out(args);
+	uint32_t i;
+
+	if (ret != kIOReturnSuccess) {
+		return ret;
+	}
+	for (i = 0; i < args->scalarOutputCount; i++) {
+		args->scalarOutput[i] = 0;
+	}
+	if (args->structureOutputDescriptor != NULL) {
+		args->structureOutputDescriptorSize = 0;
+	}
+	return kIOReturnSuccess;
+}
+
 IOReturn
 AppleIPAppenderUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
     OSObject *target, void *reference)
 {
-	static uint32_t seen;
-
 	(void)dispatch;
 	(void)target;
 	(void)reference;
 	if (args == NULL) {
 		return kIOReturnBadArgument;
 	}
-	if (selector < 32 && !(__atomic_fetch_or(&seen, 1u << selector, __ATOMIC_RELAXED) & (1u << selector))) {
-		IOLog("annibale-bb: AppleIPAppender selector %u (scalars %u/%u, struct %u/%u) unsupported\n", selector,
-		    args->scalarInputCount, args->scalarOutputCount, args->structureInputSize, args->structureOutputSize);
+	switch (selector) {
+	case 0: { /* addFlow(trafficClass, flowId), struct in with scalar fallback */
+		uint32_t tc = 0, fid = 0;
+
+		if (args->structureInput != NULL && args->structureInputSize >= 8) {
+			const uint32_t *p = (const uint32_t *)args->structureInput;
+
+			tc = p[0];
+			fid = p[1];
+		} else if (args->scalarInputCount >= 2) {
+			tc = (uint32_t)args->scalarInput[0];
+			fid = (uint32_t)args->scalarInput[1];
+		}
+		IOLockLock(bb_lock);
+		if (tc < BB_APPENDER_MAX_FLOWS) {
+			bb_appender.flow_ids[tc] = fid;
+		}
+		IOLockUnlock(bb_lock);
+		return kIOReturnSuccess;
 	}
-	return kIOReturnUnsupported;
+	case 1: { /* removeFlow(trafficClass), scalar */
+		uint32_t tc = args->scalarInputCount >= 1 ? (uint32_t)args->scalarInput[0] : 0;
+
+		IOLockLock(bb_lock);
+		if (tc < BB_APPENDER_MAX_FLOWS) {
+			bb_appender.flow_ids[tc] = 0;
+		}
+		IOLockUnlock(bb_lock);
+		return kIOReturnSuccess;
+	}
+	case 2: { /* getFlow(trafficClass, outFlowId), scalar */
+		uint32_t tc = args->scalarInputCount >= 1 ? (uint32_t)args->scalarInput[0] : 0;
+		uint32_t fid = 0;
+
+		IOLockLock(bb_lock);
+		if (tc < BB_APPENDER_MAX_FLOWS) {
+			fid = bb_appender.flow_ids[tc];
+		}
+		IOLockUnlock(bb_lock);
+		if (args->scalarOutputCount >= 1) {
+			args->scalarOutput[0] = fid;
+			args->scalarOutputCount = 1;
+		}
+		return kIOReturnSuccess;
+	}
+	case 3: { /* enable(enable, outEnabled), scalar */
+		bool en = args->scalarInputCount >= 1 && args->scalarInput[0] != 0;
+
+		IOLockLock(bb_lock);
+		bb_appender.enabled = en;
+		IOLockUnlock(bb_lock);
+		if (args->scalarOutputCount >= 1) {
+			args->scalarOutput[0] = en ? 1 : 0;
+			args->scalarOutputCount = 1;
+		}
+		return kIOReturnSuccess;
+	}
+	case 4: { /* setDormancyInterval(interval, param), struct */
+		uint32_t iv = 0, pm = 0;
+
+		if (args->structureInput != NULL && args->structureInputSize >= 8) {
+			const uint32_t *p = (const uint32_t *)args->structureInput;
+
+			iv = p[0];
+			pm = p[1];
+		}
+		IOLockLock(bb_lock);
+		bb_appender.dormancy_interval = iv;
+		bb_appender.dormancy_param = pm;
+		IOLockUnlock(bb_lock);
+		return kIOReturnSuccess;
+	}
+	case 5: /* getDormancyTime(out), scalar */
+		if (args->scalarOutputCount >= 1) {
+			args->scalarOutput[0] = 0;
+			args->scalarOutputCount = 1;
+		}
+		return kIOReturnSuccess;
+	case 6: /* getTimeAdjustment(timespec), struct out */
+		return bb_appender_zero_struct_out(args);
+	case 7: { /* getStatus(status), struct out zeroed, byte 0 is enabled */
+		IOReturn ret = bb_appender_zero_struct_out(args);
+		bool en;
+
+		if (ret != kIOReturnSuccess) {
+			return ret;
+		}
+		IOLockLock(bb_lock);
+		en = bb_appender.enabled;
+		IOLockUnlock(bb_lock);
+		if (args->structureOutput != NULL && args->structureOutputSize >= 1) {
+			((uint8_t *)args->structureOutput)[0] = en ? 1 : 0;
+		}
+		return kIOReturnSuccess;
+	}
+	case 8: /* setLinkQualityMetric(lqm), scalar */
+		if (args->scalarInputCount >= 1) {
+			IOLockLock(bb_lock);
+			bb_appender.link_quality = (int32_t)args->scalarInput[0];
+			IOLockUnlock(bb_lock);
+		}
+		return kIOReturnSuccess;
+	case 9:  /* restartDormancyCheck() */
+	case 11: /* reportLinkThroughput(throughput) */
+		return kIOReturnSuccess;
+	case 10: /* copyWakeBuffer(buf, cap, outLen, outTs), mixed: empty */
+	case 12: /* getOpenPortsExt(..., outCount), mixed: empty */
+	case 18: /* getKeepaliveOffloadFrames(..., outCount), mixed: empty */
+		return bb_appender_zero_mixed_out(args);
+	case 13: /* enableLowPowerPDPThrottle(bool), scalar */
+		IOLockLock(bb_lock);
+		bb_appender.lp_throttle_en = args->scalarInputCount >= 1 && args->scalarInput[0] != 0;
+		IOLockUnlock(bb_lock);
+		return kIOReturnSuccess;
+	case 14: /* activateLowPowerPDPThrottle(bool), scalar */
+		IOLockLock(bb_lock);
+		bb_appender.lp_throttle_act = args->scalarInputCount >= 1 && args->scalarInput[0] != 0;
+		IOLockUnlock(bb_lock);
+		return kIOReturnSuccess;
+	case 15: /* getNumLowPowerPDPThrottleStats(stats), struct out */
+	case 19: /* notifyDedicatedBearer(in, out), struct out */
+		return bb_appender_zero_struct_out(args);
+	case 16: { /* blockPDPTraffic(pdpIdx, block), scalar */
+		static uint32_t unblock_seen;
+		uint32_t idx, prev_mask, new_mask;
+		bool block;
+
+		if (args->scalarInputCount < 2 || args->scalarInput[0] >= BB_APPENDER_MAX_PDP_UNITS) {
+			return kIOReturnBadArgument;
+		}
+		idx = (uint32_t)args->scalarInput[0];
+		block = args->scalarInput[1] != 0;
+		IOLockLock(bb_lock);
+		prev_mask = bb_appender.pdp_blocked_mask;
+		if (block) {
+			bb_appender.pdp_blocked_mask |= (1u << idx);
+		} else {
+			bb_appender.pdp_blocked_mask &= ~(1u << idx);
+		}
+		new_mask = bb_appender.pdp_blocked_mask;
+		IOLockUnlock(bb_lock);
+		if (!block && new_mask == 0 && new_mask != prev_mask &&
+		    __atomic_fetch_add(&unblock_seen, 1u, __ATOMIC_RELAXED) < 2) {
+			IOLog("annibale-bb: AppleIPAppender blockPDPTraffic pdp=%u mask=0x%x\n", idx, new_mask);
+		}
+		return kIOReturnSuccess;
+	}
+	case 17: /* enableMetadataTrailer(bool, outEnabled), scalar: always off */
+		if (args->scalarOutputCount >= 1) {
+			args->scalarOutput[0] = 0;
+			args->scalarOutputCount = 1;
+		}
+		return kIOReturnSuccess;
+	case 20: /* registerFilterRuleCallBack(...), async scalar: save the reference, never push */
+		if (bb_appender_is_async(args)) {
+			IOLockLock(bb_lock);
+			bb_appender_copy_async_ref(bb_appender.filter_cb_ref, args);
+			bb_appender.filter_cb_set = true;
+			IOLockUnlock(bb_lock);
+		}
+		return kIOReturnSuccess;
+	default: {
+		static uint32_t seen;
+
+		if (selector < 32 && !(__atomic_fetch_or(&seen, 1u << selector, __ATOMIC_RELAXED) & (1u << selector))) {
+			IOLog("annibale-bb: AppleIPAppender selector %u (scalars %u/%u, struct %u/%u) unsupported\n", selector,
+			    args->scalarInputCount, args->scalarOutputCount, args->structureInputSize, args->structureOutputSize);
+		}
+		return kIOReturnUnsupported;
+	}
+	}
+}
+/* appender-impl-end */
+
+bool
+annibale_bb_pdp_is_blocked(uint32_t pdp_idx)
+{
+	bool blocked;
+
+	if (bb_lock == NULL || pdp_idx >= BB_APPENDER_MAX_PDP_UNITS) {
+		return false;
+	}
+	IOLockLock(bb_lock);
+	blocked = (bb_appender.pdp_blocked_mask & (1u << pdp_idx)) != 0;
+	IOLockUnlock(bb_lock);
+	return blocked;
 }
 
 /* libPCITransport's PDP listener matches the base class; ApplePDPHelper picks its variant by the leaf (the MAV one). */
@@ -481,8 +819,74 @@ OSDefineMetaClassAndStructors(AppleBasebandPCIMAVPDPManager, AppleBasebandPCIPDP
 
 /* ------------------------------------------------------------------ publication */
 
+/*
+ * Simulated exec stage. Stock createSetupInterfaces(execEnv) publishes sahara only at SBL (execenv=1); the bridge holds the sahara
+ * interface unregistered until the first-stage BHI image push advances PBL->SBL, then registers it so IOABPClass matches it at the
+ * right stage instead of during PBL. bootstage is the IOABPControlClass exec window (getLastKnownBootStage reads the property).
+ * Source: docs/analysis/2026-11-30-ro-baseband-pci-kernel.md §6/§11; annibale_bb_sahara.h bbs_exec_stage.
+ */
+static AppleBasebandPCIInterface *bb_sahara_if;   /* held at boot, registered at SBL */
+static IOService *bb_control_svc;                /* bootstage property window */
+static uint32_t bb_exec_stage;                   /* bbs_exec_stage: PBL at boot */
+
+static void
+bb_bootstage_prop(uint32_t stage)
+{
+	OSNumber *n;
+
+	if (bb_control_svc == NULL) {
+		return;
+	}
+	n = OSNumber::withNumber((unsigned long long)stage, 32);
+	if (n != NULL) {
+		bb_control_svc->setProperty("bootstage", n);
+		n->release();
+	}
+}
+
+/* First-stage BHI image push completed: advance PBL->SBL and register the held sahara interface (bb_lock not held across register). */
+static void
+bb_enter_sbl(void)
+{
+	AppleBasebandPCIInterface *ifp = NULL;
+
+	IOLockLock(bb_lock);
+	if (bb_exec_stage < (uint32_t)BBS_EXEC_SBL && bb_sahara_if != NULL) {
+		bb_exec_stage = bbs_stage_on_image(bb_exec_stage);
+		ifp = bb_sahara_if;
+		bb_sahara_if = NULL;
+	}
+	IOLockUnlock(bb_lock);
+	if (ifp != NULL) {
+		bb_bootstage_prop(bb_exec_stage);
+		ifp->registerService();
+		ifp->release();
+		IOLog("annibale-bb: SBL entered (bootstage %u), sahara interface published\n", bb_exec_stage);
+	}
+}
+
+/* Image transfer completed: advance SBL->AMSS (the qmux interfaces are already published). */
+static void
+bb_sahara_stage_complete(void)
+{
+	uint32_t next;
+
+	IOLockLock(bb_lock);
+	next = bbs_stage_on_complete(bb_exec_stage);
+	if (next != bb_exec_stage) {
+		bb_exec_stage = next;
+	} else {
+		next = 0;
+	}
+	IOLockUnlock(bb_lock);
+	if (next != 0) {
+		bb_bootstage_prop(next);
+		IOLog("annibale-bb: AMSS entered (bootstage %u)\n", next);
+	}
+}
+
 static bool
-bb_publish(IOService *service, IOService *provider, const char *user_client)
+bb_publish(IOService *service, IOService *provider, const char *user_client, IOService **keep = NULL)
 {
 	if (service == NULL || !service->init()) {
 		OSSafeReleaseNULL(service);
@@ -498,7 +902,11 @@ bb_publish(IOService *service, IOService *provider, const char *user_client)
 		return false;
 	}
 	service->registerService();
-	service->release();                     /* the registry holds it */
+	if (keep != NULL) {
+		*keep = service;                    /* caller keeps a reference (bootstage window) */
+	} else {
+		service->release();                 /* the registry holds it */
+	}
 	return true;
 }
 
@@ -556,7 +964,7 @@ void
 annibale_bb_start(void)
 {
 	IOService *provider = IOService::getPlatform();
-	uint32_t enabled = 0, made = 0, wanted = 4u + BBB_CHANNEL_COUNT;
+	uint32_t enabled = 0, no_wds = 0, sim_activation = 0, made = 0, wanted = 4u + BBB_CHANNEL_COUNT;
 
 	if (!PE_parse_boot_argn("bb", &enabled, sizeof(enabled)) || enabled == 0 || bb_published || provider == NULL) {
 		return;
@@ -568,14 +976,29 @@ annibale_bb_start(void)
 		return;
 	}
 	bbq_init(&bb_qmux, bb_find_server, NULL);
+	PE_parse_boot_argn("modem_no_wds", &no_wds, sizeof(no_wds));
+	bb_qmux.no_wds = no_wds == 1;
+	PE_parse_boot_argn("bb_sim_activation", &sim_activation, sizeof(sim_activation));
+	PE_parse_boot_argn("modem_nas_usage", &bb_usage_arg, sizeof(bb_usage_arg));
+	PE_parse_boot_argn("bb_wds_selftest", &bb_wds_selftest_arg, sizeof(bb_wds_selftest_arg));
+	PE_parse_boot_argn("bb_radio_diag", &bb_radio_diag_arg, sizeof(bb_radio_diag_arg));
+	bb_act.extended = sim_activation == 1;
 	bbb_control_init(&bb_board);
+	bbs_init(&bb_sahara);
+	bb_exec_stage = BBS_EXEC_PBL;
 	made += bb_publish(OSTypeAlloc(AppleBaseband), provider, "AppleBasebandUserClient");
-	made += bb_publish(OSTypeAlloc(AppleBasebandPCIControl), provider, "AppleBasebandPCIControlUserClient");
+	made += bb_publish(OSTypeAlloc(AppleBasebandPCIControl), provider, "AppleBasebandPCIControlUserClient", &bb_control_svc);
+	bb_bootstage_prop(bb_exec_stage);
 	for (uint32_t c = 0; c < BBB_CHANNEL_COUNT; c++) {
 		AppleBasebandPCIInterface *interface = OSTypeAlloc(AppleBasebandPCIInterface);
 		if (interface != NULL && interface->init() && interface->setup(c) && interface->attach(provider)) {
 			if (interface->start(provider)) {
-				interface->registerService();
+				if (c == BBB_SAHARA) {
+					bb_sahara_if = interface;   /* hold unregistered until SBL; counted so the node is made at boot */
+					interface = NULL;
+				} else {
+					interface->registerService();
+				}
 				made++;
 			} else {
 				interface->detach(provider);

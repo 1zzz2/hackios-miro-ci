@@ -52,23 +52,17 @@ struct annibale_qrtr_port {
 	} lookups[4];
 };
 
-static bool qrtr_trace;   /* handoff 14.77: ipcr_trace=1 */
-void
-annibale_qrtr_trace(bool on)
-{
-	qrtr_trace = on;
-	printf("qrtr: datagram trace %s\n", on ? "on" : "off");
-}
-
 static LCK_GRP_DECLARE(qrtr_lock_group, "annibale-qrtr");
 static LCK_MTX_DECLARE(qrtr_lock, &qrtr_lock_group);    /* the tables below */
 static LCK_MTX_DECLARE(qrtr_calling, &qrtr_lock_group); /* held by the link's thread around a callback */
-/* The modem's own QMI clients, the TFTP and rmtfs servers, and up to 64 QMUX clients of the baseband bridge (bb=1). */
-static struct annibale_qrtr_port qrtr_ports[96];
+/* The modem's own QMI clients, the TFTP and rmtfs servers, and up to 128 QMUX clients of the baseband bridge (bb=1). */
+static struct annibale_qrtr_port qrtr_ports[160];
 static struct {
 	uint32_t service, instance, node, port;
 	bool there;
+	uint64_t generation;
 } qrtr_servers[96];
+static uint64_t qrtr_server_generation;
 #define QRTR_MAX_LOCAL_SERVERS  16
 static struct {
 	uint32_t service, instance, port;
@@ -79,6 +73,14 @@ static uint32_t qrtr_peer = QRTR_NODE_NONE;      /* the other side's node; QRTR_
 static uint32_t qrtr_next_port = QRTR_FIRST_PORT, qrtr_in, qrtr_out, qrtr_hellos, qrtr_dropped;
 static thread_t calling_thread;                 /* the link's thread, while it holds qrtr_calling */
 static int (*link_send)(const void *data, uint32_t length);
+
+/* Pending RESUME_TX control replies deferred when GLINK TX intents are temporarily exhausted. */
+#define QRTR_MAX_PENDING_RESUME 32
+static struct {
+	bool active;
+	uint32_t from_port, to_node, to_port, client_node, client_port;
+} qrtr_pending_resumes[QRTR_MAX_PENDING_RESUME];
+static uint32_t qrtr_resume_deferred;
 
 #define QRTR_MAX_LINKS          4
 static struct {
@@ -135,6 +137,85 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	return error;
 }
 
+static void
+qrtr_defer_resume(uint32_t from_port, uint32_t to_node, uint32_t to_port, uint32_t client_node, uint32_t client_port, int err)
+{
+	int free_slot = -1;
+	bool duplicate = false;
+
+	lck_mtx_lock(&qrtr_lock);
+	for (unsigned i = 0; i < QRTR_MAX_PENDING_RESUME; i++) {
+		if (qrtr_pending_resumes[i].active) {
+			if (qrtr_pending_resumes[i].to_node == to_node &&
+			    qrtr_pending_resumes[i].to_port == to_port &&
+			    qrtr_pending_resumes[i].client_node == client_node &&
+			    qrtr_pending_resumes[i].client_port == client_port) {
+				duplicate = true;
+				break;
+			}
+		} else if (free_slot < 0) {
+			free_slot = (int)i;
+		}
+	}
+	if (!duplicate && free_slot >= 0) {
+		qrtr_pending_resumes[free_slot].active = true;
+		qrtr_pending_resumes[free_slot].from_port = from_port;
+		qrtr_pending_resumes[free_slot].to_node = to_node;
+		qrtr_pending_resumes[free_slot].to_port = to_port;
+		qrtr_pending_resumes[free_slot].client_node = client_node;
+		qrtr_pending_resumes[free_slot].client_port = client_port;
+	}
+	lck_mtx_unlock(&qrtr_lock);
+	if (!duplicate && qrtr_resume_deferred++ < 16u) {
+		printf("qrtr: deferred RESUME_TX for %u:%#x -> %u:%u (err=%d%s)\n",
+		    client_node, client_port, to_node, to_port, err, free_slot < 0 ? ", full" : "");
+	}
+}
+
+/* Flush deferred RESUME_TX replies before regular data so remote IPC Router flow control never stalls. */
+static int
+qrtr_flush_resumes(uint32_t filter_node)
+{
+	int blocked_err = 0;
+
+	for (unsigned i = 0; i < QRTR_MAX_PENDING_RESUME; i++) {
+		uint32_t from_port, to_node, to_port, client_node, client_port;
+
+		lck_mtx_lock(&qrtr_lock);
+		if (!qrtr_pending_resumes[i].active ||
+		    (filter_node != QRTR_NODE_NONE && qrtr_pending_resumes[i].to_node != filter_node)) {
+			lck_mtx_unlock(&qrtr_lock);
+			continue;
+		}
+		from_port = qrtr_pending_resumes[i].from_port;
+		to_node = qrtr_pending_resumes[i].to_node;
+		to_port = qrtr_pending_resumes[i].to_port;
+		client_node = qrtr_pending_resumes[i].client_node;
+		client_port = qrtr_pending_resumes[i].client_port;
+		lck_mtx_unlock(&qrtr_lock);
+
+		struct qrtr_control resume = { .command = QRTR_RESUME_TX, .words = { client_node, client_port } };
+		int err = qrtr_out_packet(QRTR_RESUME_TX, from_port, to_node, to_port, &resume, sizeof(resume));
+		if (err == 0 || err == ENOTCONN) {
+			lck_mtx_lock(&qrtr_lock);
+			if (qrtr_pending_resumes[i].active &&
+			    qrtr_pending_resumes[i].to_node == to_node &&
+			    qrtr_pending_resumes[i].to_port == to_port &&
+			    qrtr_pending_resumes[i].client_node == client_node &&
+			    qrtr_pending_resumes[i].client_port == client_port) {
+				qrtr_pending_resumes[i].active = false;
+			}
+			lck_mtx_unlock(&qrtr_lock);
+		} else {
+			blocked_err = err;
+			if (filter_node != QRTR_NODE_NONE) {
+				break;
+			}
+		}
+	}
+	return blocked_err;
+}
+
 static bool
 qrtr_matches(uint32_t service, uint32_t instance, unsigned server)
 {
@@ -142,13 +223,12 @@ qrtr_matches(uint32_t service, uint32_t instance, unsigned server)
 	       (instance == 0 || qrtr_servers[server].instance == instance);
 }
 
-/* The baseband bridge uses the lowest announced instance of the service on MPSS (node 0). */
-int annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port);
-
-int
+/* Choose the lowest announced instance of the service on MPSS (node 0). */
+uint64_t
 annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port)
 {
 	int found = -1;
+	uint64_t generation = 0;
 
 	lck_mtx_lock(&qrtr_lock);
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
@@ -162,9 +242,10 @@ annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port)
 	if (found >= 0) {
 		*node = qrtr_servers[found].node;
 		*port = qrtr_servers[found].port;
+		generation = qrtr_servers[found].generation;
 	}
 	lck_mtx_unlock(&qrtr_lock);
-	return found >= 0;
+	return generation;
 }
 
 /* Everybody who looked a service up is told that it has come, or gone. From the link's thread. */
@@ -266,7 +347,10 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		}
 		break;
 	}
-	case QRTR_NEW_SERVER:
+	case QRTR_NEW_SERVER: {
+		uint32_t old_service = 0, old_instance = 0;
+		bool replaced = false;
+
 		if (header->from_node == 0 && control->words[2] == 0 &&
 		    control->words[0] != 0 && control->words[3] != 0) {
 			enum annibale_mpss_discovery_counter counter;
@@ -290,6 +374,16 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			}
 		}
 		if (found >= 0) {
+			old_service = qrtr_servers[found].service;
+			old_instance = qrtr_servers[found].instance;
+			replaced = qrtr_servers[found].there &&
+			    (old_service != control->words[0] || old_instance != control->words[1]);
+			if (!qrtr_servers[found].there || replaced) {
+				if (++qrtr_server_generation == 0) {
+					++qrtr_server_generation;
+				}
+				qrtr_servers[found].generation = qrtr_server_generation;
+			}
 			qrtr_servers[found].there = true;
 			qrtr_servers[found].service = control->words[0];
 			qrtr_servers[found].instance = control->words[1];
@@ -297,10 +391,14 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			qrtr_servers[found].port = control->words[3];
 		}
 		lck_mtx_unlock(&qrtr_lock);
+		if (replaced) {
+			qrtr_tell(old_service, old_instance, control->words[2], control->words[3], false);
+		}
 		printf("qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
 		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
 		qrtr_tell(control->words[0], control->words[1], control->words[2], control->words[3], true);
 		break;
+	}
 	case QRTR_DEL_SERVER:
 	case QRTR_BYE:
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
@@ -410,10 +508,6 @@ qrtr_input(const uint8_t *data, uint32_t length)
 		return;
 	}
 	qrtr_in++;
-	if (qrtr_trace) {
-		printf("QRTRIN len=%u type=%u from=%u:%u to=%u:%u size=%u\n", length, header.type,
-		    header.from_node, header.from_port, header.to_node, header.to_port, header.size);
-	}
 	if (qrtr_peer == QRTR_NODE_NONE) {
 		qrtr_peer = header.from_node;
 	}
@@ -423,17 +517,16 @@ qrtr_input(const uint8_t *data, uint32_t length)
 	if (header.confirm) {
 		/* the sender counts what it has sent to this port, and waits for this before it sends many more */
 		struct qrtr_control resume = { .command = QRTR_RESUME_TX, .words = { header.to_node, header.to_port } };
+		int rerr = qrtr_out_packet(QRTR_RESUME_TX, header.to_port, header.from_node, header.from_port, &resume, sizeof(resume));
 
-		qrtr_out_packet(QRTR_RESUME_TX, header.to_port, header.from_node, header.from_port, &resume, sizeof(resume));
+		if (rerr != 0 && rerr != ENOTCONN) {
+			qrtr_defer_resume(header.to_port, header.from_node, header.from_port, header.to_node, header.to_port, rerr);
+		}
 	}
 	if (header.to_port == QRTR_CONTROL) {
 		struct qrtr_control control = { 0 };
 
 		memcpy(&control, data + at, header.size < sizeof(control) ? header.size : sizeof(control));
-		if (qrtr_trace) {
-			printf("QRTRCTL type=%u cmd=%u words=%u %u %u %u\n", header.type, control.command,
-			    control.words[0], control.words[1], control.words[2], control.words[3]);
-		}
 		qrtr_control(&header, &control);
 		return;
 	}
@@ -457,6 +550,7 @@ qrtr_input(const uint8_t *data, uint32_t length)
 static void
 qrtr_fresh(void)
 {
+	(void)qrtr_flush_resumes(QRTR_NODE_NONE);
 	for (unsigned p = 0; p < sizeof(qrtr_ports) / sizeof(qrtr_ports[0]); p++) {
 		for (unsigned l = 0; l < 4; l++) {
 			annibale_qrtr_server_t server;
@@ -507,8 +601,14 @@ qrtr_open(annibale_qrtr_receive_t receive, annibale_qrtr_server_t server, void *
 static int
 qrtr_send(struct annibale_qrtr_port *port, uint32_t node, uint32_t to, const void *data, size_t length)
 {
+	int rerr;
+
 	if (port == NULL || port->number == 0 || length > ANNIBALE_QRTR_MAX) {
 		return EINVAL;
+	}
+	rerr = qrtr_flush_resumes(node);
+	if (rerr != 0) {
+		return rerr;
 	}
 	return qrtr_out_packet(QRTR_DATA, port->number, node, to, data, (uint32_t)length);
 }
@@ -730,6 +830,11 @@ annibale_qrtr_attach_node(uint32_t peer_node, int (*send)(const void *data, uint
 				qrtr_servers[i].there = false;
 			}
 		}
+		for (unsigned i = 0; i < QRTR_MAX_PENDING_RESUME; i++) {
+			if (qrtr_pending_resumes[i].active && qrtr_pending_resumes[i].to_node == peer_node) {
+				qrtr_pending_resumes[i].active = false;
+			}
+		}
 	}
 	lck_mtx_unlock(&qrtr_lock);
 	if (send != NULL && !already_answered) {
@@ -772,12 +877,4 @@ annibale_qrtr_counts(struct annibale_qrtr_counts *counts)
 		counts->services += qrtr_servers[i].there;
 	}
 	lck_mtx_unlock(&qrtr_lock);
-}
-
-/* Compat shim: the older AnnibaleBaseband.cpp in this tree calls annibale_qrtr_server_find(); the renamed one is the MPSS variant. */
-int annibale_qrtr_server_find(uint32_t service, uint32_t *node, uint32_t *port);
-int
-annibale_qrtr_server_find(uint32_t service, uint32_t *node, uint32_t *port)
-{
-	return annibale_qrtr_mpss_server_find(service, node, port);
 }

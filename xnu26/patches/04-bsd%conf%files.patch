@@ -11,7 +11,6 @@ index 60d8aa6..f8d3038 100644
 +bsd/dev/annibale/annibale_threads.c	standard
 +bsd/dev/annibale/annibale_virtio_input.c	standard
 +bsd/dev/annibale/annibale_goodix.c	standard
-+bsd/dev/annibale/annibale_fts.c	standard
 +bsd/dev/annibale/annibale_battery_state.c	standard
 +bsd/dev/annibale/annibale_ufs.c	standard
 +bsd/dev/annibale/annibale_ufshc.c	standard
@@ -73,6 +72,7 @@ index 60d8aa6..f8d3038 100644
 +bsd/dev/annibale/annibale_iris_hfi.c	standard
 +bsd/dev/annibale/annibale_sensors.c	standard
 +bsd/dev/annibale/annibale_ipa.c		standard
++bsd/dev/annibale/annibale_qtee.c	standard
 +bsd/dev/annibale/annibale_modem.c	standard
  
  bsd/libkern/crc32.c			standard

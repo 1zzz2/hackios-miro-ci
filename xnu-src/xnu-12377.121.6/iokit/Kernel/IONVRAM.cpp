@@ -1446,6 +1446,12 @@ IODTNVRAM::start(IOService *provider)
 
 	DEBUG_ALWAYS("...\n");
 
+	int miro_skip_nvram = 0;
+	if (PE_parse_boot_argn("ionvram", &miro_skip_nvram, sizeof(miro_skip_nvram)) && miro_skip_nvram == 0) {
+		IOLog("miro: IODTNVRAM::start bypassed (ionvram=0)\n");
+		return false;
+	}
+
 	require(super::start(provider), fail);
 
 	// Check if our overridden init function was called

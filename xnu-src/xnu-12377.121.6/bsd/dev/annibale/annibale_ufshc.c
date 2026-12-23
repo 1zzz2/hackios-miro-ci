@@ -961,7 +961,6 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	    (auto_hibern8 == 1 || auto_hibern8 == 2)) {
 		hc_runtime_ahit = auto_hibern8 == 2 ? AHIT_MS(50u) : AHIT_5_MS;
 		hc_link_probe = 5; /* Reuse the boot read and link recovery checks before enabling AHIT. */
-		hc_say("ufs: native: link probe %u auto_hibern8 %u\n", hc_link_probe, auto_hibern8);
 	}
 	if (loader->hc_pa != UFSHC_PHYS || loader->area_pa == 0 || loader->slots != SLOTS || (loader->area_pa & 0x3ff) ||
 	    loader->ucd_size < 2048 || loader->ucd_size < UCD_PRDT + 16 * (hc_slot_buffer / PRD_MAX + 1) || (loader->ucd_offset & 0x7f) ||

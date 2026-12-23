@@ -151,6 +151,8 @@ void sleh_synchronous(arm_context_t *, uint64_t, vm_offset_t, bool);
 
 
 void sleh_irq(arm_saved_state_t *);
+
+extern void miro_wdt_tick(void);
 void sleh_fiq(arm_saved_state_t *);
 void sleh_serror(arm_context_t *context, uint64_t esr, vm_offset_t far);
 void sleh_invalid_stack(arm_context_t *context, uint64_t esr, vm_offset_t far) __dead2;
@@ -3078,6 +3080,7 @@ sleh_irq(arm_saved_state_t *state)
 #endif
 
 	entropy_collect();
+	miro_wdt_tick();
 
 
 	sleh_interrupt_handler_epilogue();
