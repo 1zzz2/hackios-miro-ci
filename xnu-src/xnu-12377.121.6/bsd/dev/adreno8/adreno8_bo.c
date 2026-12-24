@@ -52,8 +52,13 @@ adreno8_bo_ready(void)
 	absolutetime_to_nanoseconds(now - bo_checked, &since);
 	if (bo_checked != 0 && since < BO_CHECK_NS) return true;
 	if (!adreno8_gpu_commands_ready() || !adreno8_gpu_memory_ready() ||
-	    !adreno8_hwsched_ready() || !adreno8_hfi_poll() || adreno8_gpu_faulted())
+	    !adreno8_hwsched_ready() || !adreno8_hfi_poll() || adreno8_gpu_faulted()) {
+		/* which of the five: the one line bo_fail prints arrives after the log may be gone */
+		printf("adreno8: BO health check: commands %u memory %u hwsched %u hfi %u faulted %u\n",
+		    adreno8_gpu_commands_ready(), adreno8_gpu_memory_ready(), adreno8_hwsched_ready(),
+		    adreno8_hfi_poll(), adreno8_gpu_faulted());
 		return bo_fail("health check");
+	}
 	bo_checked = now;
 	return true;
 }
