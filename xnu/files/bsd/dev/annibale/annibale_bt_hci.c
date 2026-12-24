@@ -525,7 +525,11 @@ download(const char *name, bool nvm)
 		return false;
 	}
 	if (nvm) {
-		if (!nvm_edits(data, size, edit, &edits)) {
+		uint32_t raw = 0;
+
+		if (PE_parse_boot_argn("bt_nvm_raw", &raw, sizeof(raw)) && raw != 0) {
+			bt_say("bt: %s: sent without the driver's tag edits (bt_nvm_raw)\n", name);
+		} else if (!nvm_edits(data, size, edit, &edits)) {
 			return false;
 		}
 	} else {
@@ -613,6 +617,25 @@ nvm(char *used, size_t size)
 {
 	char names[4][32];
 	unsigned count = 0;
+	uint32_t opt = 0;
+	char forced[32];
+
+	if (PE_parse_boot_argn("bt_skip_nvm", &opt, sizeof(opt)) && opt != 0) {
+		bt_say("bt: nvm: skipped (bt_skip_nvm): the chip keeps its own\n");
+		strlcpy(used, "(skipped)", size);
+		return true;
+	}
+	if (PE_parse_boot_argn("bt_nvm", forced, sizeof(forced)) && forced[0] != 0) {
+		uint64_t length = 0;
+
+		if (annibale_image_file("fw", forced, &length, NULL) == NULL) {
+			bt_say("bt: stop: nvm: forced %s is not in fw/\n", forced);
+			return false;
+		}
+		bt_say("bt: nvm: forced %s (bt_nvm)\n", forced);
+		strlcpy(used, forced, size);
+		return download(forced, true);
+	}
 
 	/* WCN7861 (Brahma) boards name the NVM in firmware-name: brhbtnv20.bin */
 	snprintf(names[count++], sizeof(names[0]), "brhbtnv%02x.bin", chip.rom_ver);
