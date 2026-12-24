@@ -62,6 +62,7 @@ typedef struct {
     uint32_t seq, errcode, last_status;
     uint64_t sbl_addr, table_addr;
     uint32_t sbl_size, table_size, msi_vector;
+    uint32_t whole;                      /* miro 2026-12-09: whole ELF via BHI, no SBL split / BHIe */
 } MhiBoot;
 
 /* One BHIe vector table entry: a DMA segment's address and size, as the device reads them (little endian). */
@@ -75,6 +76,8 @@ uint32_t mhi_boot_state(MhiBoot *m);
  * describing the whole image (size: bytes of the table). seq: a nonzero value the doorbells carry (the owner's random number). */
 uint32_t mhi_boot_begin(MhiBoot *m, uint32_t msi_vector, uint64_t sbl_addr, uint32_t sbl_size, uint64_t table_addr, uint32_t table_size,
                         uint32_t seq);
+/* miro 2026-12-09: when set, BHI carries one whole single-ELF image; the state machine never rings BHIe. */
+void mhi_boot_set_whole(MhiBoot *m, uint32_t on);
 /* Re-reads what the current phase waits for and moves on; returns the phase. */
 uint32_t mhi_boot_step(MhiBoot *m);
 /* The owner programmed the MHI contexts (phase MhiNeedContexts): requests M0 and waits for the secondary boot loader. */

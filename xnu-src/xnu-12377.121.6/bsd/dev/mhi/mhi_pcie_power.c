@@ -34,6 +34,7 @@
 #include <machine/machine_routines.h>
 #include <sys/annibale_audio.h>
 #include <sys/annibale_rpmh.h>
+#include <sys/errno.h>
 #include <sys/systm.h>
 
 #include "mhi_pcie_private.h"
@@ -137,7 +138,7 @@ rpmh_address(const char *name)
  * The switching regulators get no mode vote unless pcie_smps_hpm=1, which votes them into high-power mode (PWM; 7 on
  * PMIC5, the same number as an LDO's HPM), as mainline's sm8750-mtp.dts starts s5f, s4d, s1d and s7i.
  */
-static const struct supply {
+static struct supply {
 	const char *name, *what;
 	uint32_t mv, min_uv, max_uv;
 	bool ldo;
@@ -146,13 +147,62 @@ static const struct supply {
 	{ "ldog3", "PHY vdda-pll (L3G)", 1200, 1200000, 1256000, true },
 	{ "ldof3", "card vdd-wlan-io (L3F)", 1800, 1800000, 1800000, true },
 	{ "ldof2", "card vdd-wlan-io12 (L2F)", 1200, 1200000, 1200000, true },
-	{ "ldok6", "card vdd-wlan-ant-share (L6K)", 1800, 1800000, 1800000, true },
-	{ "smpf5", "card vdd-wlan (S5F)", 954, 932000, 1000000, false },
-	{ "smpd4", "card vdd-wlan-aon (S4D)", 976, 976000, 1036000, false },
-	{ "smpd1", "card vdd-wlan-dig (S1D)", 976, 916000, 1100000, false },
-	{ "smpg3", "card vdd-wlan-rfa1 (S3G)", 1866, 1864000, 2000000, false },
-	{ "smpi7", "card vdd-wlan-rfa2 (S7I)", 1316, 1316000, 1340000, false },
+	{ "ldok6", "card vdd-wlan-ant-share (L6K)", 1800, 1800000, 1860000, true },
+	{ "smpf5", "card vdd-wlan (S5F), the WCSS CX 0P9 domain", 954, 876000, 1000000, false },
+	{ "smpd4", "card vdd-wlan-aon (S4D), the WCSS MX 0P9 domain", 976, 876000, 1036000, false },
+	{ "smpd1", "card vdd-wlan-dig (S1D)", 976, 876000, 1000000, false },
+	{ "smpg3", "card vdd-wlan-rfa1 (S3G)", 1866, 1860000, 2000000, false },
+	{ "smpi7", "card vdd-wlan-rfa2 (S7I)", 1316, 1312000, 1340000, false },
 };
+
+/* miro: K80 Pro (peach) supply votes measured from regulator_k80.txt and the
+ * qcom,cnss-peach device tree.  The values above are K90 OL CPR numbers.  This
+ * table is selected only by pcie_voltage_k80=1, so the default behaviour and an
+ * easy rollback stay intact.  min/max follow regulator_summary so the in-range
+ * check does not refuse the lower votes. */
+static const struct {
+	uint32_t mv, min_uv, max_uv;
+} k80_supplies[] = {
+	{ 880, 880000, 920000 },        /* ldof1  PHY vdda-phy */
+	{ 1200, 1200000, 1256000 },     /* ldog3  PHY vdda-pll */
+	{ 1800, 1800000, 1800000 },     /* ldof3  card vdd-wlan-io */
+	{ 1200, 1200000, 1200000 },     /* ldof2  card vdd-wlan-io12 */
+	{ 1776, 1776000, 1860000 },     /* ldok6  card vdd-wlan-ant-share */
+	{ 876, 876000, 1000000 },       /* smpf5  WCSS CX 0P9 */
+	{ 876, 876000, 1036000 },       /* smpd4  WCSS MX 0P9 (aon) */
+	{ 500, 500000, 1000000 },       /* smpd1  card vdd-wlan-dig */
+	{ 1856, 1856000, 2000000 },     /* smpg3  card vdd-wlan-rfa1 */
+	{ 1224, 1224000, 1340000 },     /* smpi7  card vdd-wlan-rfa2 */
+};
+static unsigned supply_count = sizeof(supplies) / sizeof(supplies[0]);
+
+/* iter388a: the rail mapping the old working PaganiWifi/Ath12kWifi stack used (PaganiWifiTables.h kRails,
+ * mtime 2026-11-25, before the 11-28 success):
+ *   ant-share = ldog2 (pm_v8g_l2), rfa2 = ldog3 (pm_v8g_l3), dig = smpf5, aon = smpd4 974;
+ * it did not vote ldok6, smpi7, smpd1 or the PHY's ldof1.  Selected only by pcie_old_rails=1. */
+static const struct supply old_supplies[] = {
+	{ "ldof3", "card vdd-wlan-io (old working)", 1800, 1800000, 1800000, true },
+	{ "ldof2", "card vdd-wlan-io12 (old working)", 1200, 1200000, 1200000, true },
+	{ "ldog2", "card vdd-wlan-ant-share (old working ldog2)", 1800, 1800000, 1860000, true },
+	{ "smpd4", "card vdd-wlan-aon (old working)", 974, 876000, 1036000, false },
+	{ "smpf5", "card vdd-wlan-dig (old working smpf5)", 954, 876000, 1000000, false },
+	{ "smpg3", "card vdd-wlan-rfa1 (old working)", 1866, 1860000, 2000000, false },
+	{ "ldog3", "card vdd-wlan-rfa2 (old working ldog3)", 1200, 1200000, 1256000, true },
+};
+
+static void
+supplies_select(void)
+{
+	uint32_t old = 0;
+
+	(void)PE_parse_boot_argn("pcie_old_rails", &old, sizeof(old));
+	if (old != 0 && sizeof(old_supplies) / sizeof(old_supplies[0]) <= sizeof(supplies) / sizeof(supplies[0])) {
+		memcpy(supplies, old_supplies, sizeof(old_supplies));
+		supply_count = (unsigned)(sizeof(old_supplies) / sizeof(old_supplies[0]));
+		printf("pcie: power: old working rail table selected (pcie_old_rails=1): %u rails\n", supply_count);
+	}
+}
+
 #define XO_NAME                 "rfclka1"           /* RPMH_RF_CLK1, the card's crystal (clk-rpmh.c) */
 #define VRM_CLOCK_ENABLE        4
 
@@ -161,7 +211,7 @@ supplies_found(uint32_t *found, uint32_t *xo)
 {
 	bool all = true;
 
-	for (unsigned i = 0; i < sizeof(supplies) / sizeof(supplies[0]); i++) {
+	for (unsigned i = 0; i < supply_count; i++) {
 		found[i] = rpmh_address(supplies[i].name);
 		printf("pcie: power: %s for the %s at RPMh %#x\n", supplies[i].name, supplies[i].what, found[i]);
 		if (found[i] == 0 || (found[i] >> 16 & 0xf) != CMD_DB_VRM) {
@@ -179,26 +229,59 @@ supplies_found(uint32_t *found, uint32_t *xo)
 	return all;
 }
 
+/* smpf5, without pulling in string.h for one comparison */
+static bool
+is_cx_rail(const struct supply *s)
+{
+	return s->name[0] == 's' && s->name[1] == 'm' && s->name[2] == 'p' && s->name[3] == 'f' &&
+	    s->name[4] == '5' && s->name[5] == '\0';
+}
+
 static bool
 supplies_on(const uint32_t *found, uint32_t xo)
 {
-	uint32_t smps_hpm = 0;
+	uint32_t smps_hpm = 0, cx_mv = 0, k80 = 0;
 
 	(void)PE_parse_boot_argn("pcie_smps_hpm", &smps_hpm, sizeof(smps_hpm));
-	for (unsigned i = 0; i < sizeof(supplies) / sizeof(supplies[0]); i++) {
+	(void)PE_parse_boot_argn("pcie_voltage_k80", &k80, sizeof(k80));
+	if (k80 != 0) {
+		printf("pcie: power: K80 measured supply table selected (pcie_voltage_k80=1)\n");
+	}
+	/*
+	 * pcie_cx_mv= overrides smpf5, the WCSS CX 0P9 domain (qcom,pmu_vreg_map: VDDD_WLCX_0P9 -> s5f).
+	 * This phone's qcom,pdc_init_table votes s5f.v upval 876 / dwnval 876; 954 mV is the OL CPR table's
+	 * value, which is what the code has been sending. 876 is what the card's own init sequence asks for,
+	 * and the firmware's PCSS watchdog timeout path names /vcs/vdd_wcss_cx, this rail.
+	 */
+	(void)PE_parse_boot_argn("pcie_cx_mv", &cx_mv, sizeof(cx_mv));
+	for (unsigned i = 0; i < supply_count; i++) {
 		const struct supply *s = &supplies[i];
+		uint32_t mv = s->mv, min_uv = s->min_uv, max_uv = s->max_uv;
 		uint32_t address[3] = { found[i] + VRM_VOLTAGE, found[i] + VRM_ENABLE, found[i] + VRM_MODE };
-		uint32_t data[3] = { s->mv, 1, VRM_MODE_LDO_HPM };
+		uint32_t data[3];
 
-		if (s->mv * 1000 < s->min_uv || s->mv * 1000 > s->max_uv) {
-			printf("pcie: power: %u mV for %s is outside %u-%u uV; refused\n", s->mv, s->name, s->min_uv, s->max_uv);
+		if (k80 != 0 && i < sizeof(k80_supplies) / sizeof(k80_supplies[0])) {
+			mv = k80_supplies[i].mv;
+			min_uv = k80_supplies[i].min_uv;
+			max_uv = k80_supplies[i].max_uv;
+		}
+		if (cx_mv != 0 && is_cx_rail(s)) {
+			mv = cx_mv;
+		}
+		data[0] = mv;
+		data[1] = 1;
+		data[2] = VRM_MODE_LDO_HPM;
+
+		if (mv * 1000 < min_uv || mv * 1000 > max_uv) {
+			printf("pcie: power: %u mV for %s is outside %u-%u uV; refused\n", mv, s->name, min_uv, max_uv);
 			return false;
 		}
 		if (!annibale_rpmh_tcs_send_fixed(2u, address, data, s->ldo || smps_hpm ? 3 : 2, false)) {
 			printf("pcie: power: the vote for %s was not confirmed\n", s->name);
 			return false;
 		}
-		printf("pcie: power: %s on at %u mV%s\n", s->name, s->mv, s->ldo || smps_hpm ? ", high-power mode" : "");
+		printf("pcie: power: %s on at %u mV%s%s\n", s->name, mv, s->ldo || smps_hpm ? ", high-power mode" : "",
+		    mv != s->mv ? " (overridden)" : "");
 	}
 	{
 		uint32_t address = xo + VRM_CLOCK_ENABLE, data = 1;
@@ -212,11 +295,20 @@ supplies_on(const uint32_t *found, uint32_t xo)
 	return true;
 }
 
+
+/* handoff 14.76: the WLAN power cycle Android's cnss2 does after the cold-boot calibration
+ * (cnss_cold_boot_cal_done_hdlr: WLAN_EN low, all seven regulators off, then on again and the whole
+ * firmware boot). The votes are the ones supplies_on() placed, so power_down removes exactly them. */
+static uint32_t supply_found[sizeof(supplies) / sizeof(supplies[0])];
+static uint32_t xo_found;
+static bool supply_found_valid;
+
+
 /* ---- A: the WLAN PDC, through the always-on processor -------------------------------------------- */
 
 /*
  * pcie_aop_pdc=1: hand AOP the WLAN PDC settings Android's cnss2 sends, before any supply is voted.
- * The PDC raises and lowers the card's rf rails (s3g, s7i, s1d) and bb rails (s4d, s5f) when the card
+ * The PDC raises and lowers the card's rf rails (s3g, s7i, s1d, s5f) and bb rails (s4d) when the card
  * asks; which rails these are is this board's wiring, from the vendor device tree's
  * qcom,pdc_init_table, which cnss2 sends at probe (cnss_aop_pdc_reconfig). cnss2 then sends this
  * chip's OL CPR voltages after the target capability (cnss_aop_ol_cpr_cfg_setup); they go right after
@@ -243,7 +335,10 @@ supplies_on(const uint32_t *found, uint32_t xo)
 #define QMP_OUR_BOX_SIZE        0x34
 #define QMP_OUR_BOX             0x38
 #define QMP_UP                  0x0000ffffu
-#define QMP_MESSAGE             64                  /* cnss2's CNSS_MBOX_MSG_MAX_LEN */
+/* handoff 14.65: from qcom_aoss.ko's qmp_send(): the frame is a 4-byte header holding 100 and a
+ * fixed 100-byte zero-padded payload copied with __iowrite32_copy(..., 25 words); the OLD 64 here was
+ * cnss2's CNSS_MBOX_MSG_MAX_LEN, not the provider's frame size. */
+#define QMP_MESSAGE             100                 /* qmp_send: writel(100, box), 25-word payload */
 
 static const char *const pdc_messages[] = {
 	"{class: wlan_pdc, ss: rf, res: s3g.v, upval: 1856}",
@@ -256,18 +351,18 @@ static const char *const pdc_messages[] = {
 	"{class: wlan_pdc, ss: rf, res: s1d.v, dwnval: 880}",
 	"{class: wlan_pdc, ss: bb, res: s4d.v, upval: 976}",
 	"{class: wlan_pdc, ss: bb, res: s4d.v, dwnval: 536}",
-	"{class: wlan_pdc, ss: bb, res: s5f.m, enable: 1}",
-	"{class: wlan_pdc, ss: bb, res: s5f.v, enable: 1}",
-	"{class: wlan_pdc, ss: bb, res: s5f.v, upval: 932}",
-	"{class: wlan_pdc, ss: bb, res: s5f.v, dwnval: 444}",
-	/* the OL CPR voltages */
-	"{class: wlan_pdc, ss: rf, res: s1d.v, upval: 914}",
-	"{class: wlan_pdc, ss: bb, res: s5f.v, upval: 954}",
-	"{class: wlan_pdc, ss: bb, res: s5f.v, dwnval: 414}",
-	"{class: wlan_pdc, ss: bb, res: s4d.v, upval: 974}",
-	"{class: wlan_pdc, ss: bb, res: s4d.v, dwnval: 586}",
-	"{class: wlan_pdc, ss: rf, res: s7i.v, upval: 1314}",
-	"{class: wlan_pdc, ss: rf, res: s3g.v, upval: 1866}",
+	"{class: wlan_pdc, ss: rf, res: s5f.m, enable: 1}",
+	"{class: wlan_pdc, ss: rf, res: s5f.v, enable: 1}",
+	"{class: wlan_pdc, ss: rf, res: s5f.v, upval: 876}",
+	"{class: wlan_pdc, ss: rf, res: s5f.v, dwnval: 876}",
+};
+
+/* iter388b: the four s5f PDC messages the old working PaganiWifi default (pdc=1) sent. */
+static const char *const old_pdc_messages[] = {
+	"{class: wlan_pdc, ss: rf, res: s5f.m, enable: 1}",
+	"{class: wlan_pdc, ss: rf, res: s5f.v, enable: 1}",
+	"{class: wlan_pdc, ss: rf, res: s5f.v, upval: 876}",
+	"{class: wlan_pdc, ss: rf, res: s5f.v, dwnval: 876}",
 };
 
 static vm_offset_t aoss, ipcc;
@@ -328,14 +423,21 @@ aop_open(void)
 static void
 aop_pdc(void)
 {
-	uint32_t box = aop_open(), taken = 0;
+	uint32_t box = aop_open(), taken = 0, old = 0;
+	const char *const *msgs = pdc_messages;
+	unsigned nmsgs = (unsigned)(sizeof(pdc_messages) / sizeof(pdc_messages[0]));
 
-	for (unsigned m = 0; box != 0 && m < sizeof(pdc_messages) / sizeof(pdc_messages[0]); m++) {
+	if (PE_parse_boot_argn("pcie_old_pdc", &old, sizeof(old)) && old != 0) {
+		msgs = old_pdc_messages;
+		nmsgs = (unsigned)(sizeof(old_pdc_messages) / sizeof(old_pdc_messages[0]));
+		printf("pcie: power: old working PDC list selected (pcie_old_pdc=1): %u messages\n", nmsgs);
+	}
+	for (unsigned m = 0; box != 0 && m < nmsgs; m++) {
 		uint32_t words[QMP_MESSAGE / 4] = { 0 };
 
-		strlcpy((char *)words, pdc_messages[m], sizeof(words));
+		strlcpy((char *)words, msgs[m], sizeof(words));
 		if (rd(aoss + box) != 0) {
-			printf("pcie: power: our mailbox still holds %u bytes; \"%s\" not sent\n", rd(aoss + box), pdc_messages[m]);
+			printf("pcie: power: our mailbox still holds %u bytes; \"%s\" not sent\n", rd(aoss + box), msgs[m]);
 			break;
 		}
 		for (unsigned i = 0; i < QMP_MESSAGE / 4; i++) {
@@ -345,13 +447,15 @@ aop_pdc(void)
 		(void)rd(aoss + box);
 		aop_ring();
 		if (!poll(aoss + box, ~0u, 0, 100, 1000000, "AOP's taking of a message")) {
-			wr(aoss + box, 0);
+			printf("pcie: power: AOP did not take \"%s\"; mailbox still holds %u bytes:"
+			    " %#x %#x %#x %#x %#x %#x %#x %#x; stopping, not clearing it\n", msgs[m], rd(aoss + box),
+			    rd(aoss + box + 4), rd(aoss + box + 8), rd(aoss + box + 12), rd(aoss + box + 16),
+			    rd(aoss + box + 20), rd(aoss + box + 24), rd(aoss + box + 28), rd(aoss + box + 32));
 			break;
 		}
 		taken++;
 	}
-	printf("pcie: power: AOP took %u of the %u WLAN PDC messages\n", taken,
-	    (unsigned)(sizeof(pdc_messages) / sizeof(pdc_messages[0])));
+	printf("pcie: power: AOP took %u of the %u WLAN PDC messages\n", taken, nmsgs);
 }
 
 /* ---- A and H: two PMIC GPIOs the card's side of the board uses ---------------------------------- */
@@ -465,6 +569,19 @@ pmic_gpio(const struct pmic_gpio *pin, bool set)
 		}
 	}
 	pmic_gpio_read(pin, obsrv + 0x20UL * channel, channel, "as set");
+}
+
+/*
+ * 12-17: reset the WCN7850's Bluetooth half for a bring-up retry: BT_EN (PM8550VE-F GPIO3) low for 20 ms, then
+ * high again, the same pulse step H uses before WLAN_EN. Each PMIC write takes annibale_spmi_lock() around its
+ * SPMI transaction; the BT bring-up thread may sleep, so calling this there is fine.
+ */
+void
+annibale_bt_power_cycle(void)
+{
+	pmic_gpio(&bt_en_pin_low, true);
+	delay_for_interval(20, NSEC_PER_MSEC);
+	pmic_gpio(&bt_en_pin, true);
 }
 
 /* ---- B, H, J: pins ------------------------------------------------------------------------------ */
@@ -647,7 +764,17 @@ root_port_setup(void)
 	wr(d + 0x04, rd(d + 0x04) | 0x107);                     /* IO, memory, bus master, SERR */
 	wr(d + 0x10, 0);
 	wr(d + 0x08, (rd(d + 0x08) & 0x0000ffffu) | (0x0604u << 16));   /* class: PCI bridge */
-	wr(d + DBI_LNKCTL2, (rd(d + DBI_LNKCTL2) & ~0xfu) | 1);  /* target speed Gen1, for this first batch */
+	{
+		uint32_t gen = 1;   /* the target speed: 1 Gen1 (the first batch's conservative cap), 2 Gen2, 3 Gen3 */
+
+		(void)PE_parse_boot_argn("pcie_genspeed", &gen, sizeof(gen));
+		if (gen < 1 || gen > 3) {
+			gen = 1;
+		}
+		wr(d + DBI_LNKCTL2, (rd(d + DBI_LNKCTL2) & ~0xfu) | (gen & 0xfu));
+		printf("pcie: the root port's target speed %u (1 Gen1, 2 Gen2, 3 Gen3); link cap 0x%x\n",
+		    gen, rd(d + 0x7c));
+	}
 	wr(d + DBI_RO_WR_EN, rd(d + DBI_RO_WR_EN) & ~1u);
 }
 
@@ -664,7 +791,13 @@ mhi_pcie_power_up(const struct mhi_pcie_windows *windows)
 	uint32_t found[sizeof(supplies) / sizeof(supplies[0])], xo, ltssm = 0xff;
 	bool up = false;
 
-	w = windows;
+	supplies_select();
+	{
+		static struct mhi_pcie_windows saved_windows;   /* the caller's struct may be on its stack */
+
+		saved_windows = *windows;
+		w = &saved_windows;
+	}
 	rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
 	cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
 	tcsr = ml_io_map(TCSR_CLKREF_PHYS, 0x1000);
@@ -702,6 +835,9 @@ mhi_pcie_power_up(const struct mhi_pcie_windows *windows)
 	if (!supplies_on(found, xo)) {
 		return false;
 	}
+	memcpy(supply_found, found, sizeof(supply_found));
+	xo_found = xo;
+	supply_found_valid = true;
 	mhi_pcie_pause("D: power domains and clocks");
 	if (!clocks_on()) {
 		return false;
@@ -760,11 +896,234 @@ mhi_pcie_power_up(const struct mhi_pcie_windows *windows)
 	return true;
 }
 
-/* annibale_bt_hci.c's bring-up retry: BT_EN low 20 ms, then high, so the BT half is back in its ROM. */
+/* handoff 14.62: Android sends this chip's OL CPR voltages after the target capability
+ * (cnss_aop_ol_cpr_cfg_setup); pcie_aop_cpr=1 re-sends them at that moment. */
 void
-annibale_bt_power_cycle(void)
+mhi_pcie_power_aop_cpr(void)
 {
-	pmic_gpio(&bt_en_pin_low, true);
-	delay_for_interval(20, NSEC_PER_MSEC);
-	pmic_gpio(&bt_en_pin, true);
+	static const char *const cpr[] = {
+		"{class: wlan_pdc, ss: rf, res: s5f.v, upval: 814}",
+		"{class: wlan_pdc, ss: bb, res: s4d.v, upval: 822}",
+		"{class: wlan_pdc, ss: rf, res: s7i.v, upval: 1314}",
+		"{class: wlan_pdc, ss: rf, res: s3g.v, upval: 1866}",
+	};
+	uint32_t box = aop_open(), taken = 0;
+
+	for (unsigned m = 0; box != 0 && m < sizeof(cpr) / sizeof(cpr[0]); m++) {
+		uint32_t words[QMP_MESSAGE / 4] = { 0 };
+
+		strlcpy((char *)words, cpr[m], sizeof(words));
+		if (rd(aoss + box) != 0) {
+			printf("pcie: power: our mailbox still holds %u bytes; \"%s\" not sent\n", rd(aoss + box), cpr[m]);
+			break;
+		}
+		for (unsigned i = 0; i < QMP_MESSAGE / 4; i++) {
+			wr(aoss + box + 4 + 4 * i, words[i]);
+		}
+		wr(aoss + box, QMP_MESSAGE);
+		(void)rd(aoss + box);
+		aop_ring();
+		if (!poll(aoss + box, ~0u, 0, 100, 1000000, "AOP's taking of a CPR message")) {
+			printf("pcie: power: AOP did not take \"%s\"; mailbox still holds %u bytes:"
+			    " %#x %#x %#x %#x %#x %#x %#x %#x; stopping, not clearing it\n", cpr[m], rd(aoss + box),
+			    rd(aoss + box + 4), rd(aoss + box + 8), rd(aoss + box + 12), rd(aoss + box + 16),
+			    rd(aoss + box + 20), rd(aoss + box + 24), rd(aoss + box + 28), rd(aoss + box + 32));
+			break;
+		}
+		taken++;
+	}
+	printf("pcie: power: AOP took %u of the 4 OL CPR voltage messages\n", taken);
+}
+
+/* handoff 14.203: the driver's CAP resp TLV 0x22 carries ten PMU pins with wake/sleep voltages; Linux's
+ * pwrseq-qcom-wcn maps them onto the WLAN PDC rails and sends adjusted upval/dwnval votes to AOP after
+ * the target capability.  Port the same arithmetic and mapping here so the driver can call it from its
+ * QMI path (pcie=9 Route B: calibration in kernel, mission boot in ath12k). */
+struct ol_cpr_rail_vote {
+	const char *rail;
+	const char *ss;
+	unsigned int wake, sleep;
+	bool wake_valid, sleep_valid;
+};
+
+static const struct {
+	const char *pin;
+	const char *rail;
+} ol_cpr_pin_map[] = {
+	{ "VDDD_AON_0P9", "s5f" },
+	{ "VDDA_RFA_1P9", "s3g" },
+	{ "VDDA_RFA_1P3", "s7i" },
+	{ "VDDA_RFA_0P9", "s5f" },
+	{ "VDDD_WLMX_0P9", "s4d" },
+	{ "VDDD_WLCX_0P9", "s5f" },
+	{ "VDDD_BTCX_0P9", "s5f" },
+	{ "VDDD_BTCMX_0P9", "s5f" },
+	{ "VDDA_PCIE_1P2", "s7i" },
+	{ "VDDA_PCIE_0P9", "s7i" },
+};
+
+static bool
+ol_cpr_adjust(unsigned int mv, unsigned int ir_drop, unsigned int *out)
+{
+	unsigned long long rounded = ((unsigned long long)mv + 3ULL) & ~3ULL;
+
+	if (rounded < 16ULL || rounded - 16ULL + ir_drop > 0xffffffffULL)
+		return false;
+	*out = (unsigned int)(rounded - 16ULL + ir_drop);
+	return true;
+}
+
+int
+mhi_pcie_power_apply_ol_cpr(const void *params, unsigned int count)
+{
+	struct miro_pmu_param {
+		char pin_name[32];
+		uint32_t wake_valid, wake, sleep_valid, sleep;
+	};
+	const struct miro_pmu_param *p = params;
+	struct ol_cpr_rail_vote votes[4] = {
+		{ "s5f", "rf", 0, 0, false, false },
+		{ "s4d", "bb", 0, 0, false, false },
+		{ "s3g", "rf", 0, 0, false, false },
+		{ "s7i", "rf", 0, 0, false, false },
+	};
+	char messages[8][QMP_MESSAGE];
+	unsigned int nm = 0, mapped = 0, unknown = 0, sent = 0;
+	uint32_t box;
+	{
+		uint32_t no = 0;
+
+		if (PE_parse_boot_argn("pcie_no_olcpr", &no, sizeof(no)) && no != 0) {
+			printf("pcie: power: OL CPR skipped (pcie_no_olcpr=1)\n");
+			return 0;
+		}
+	}
+
+	if (p == NULL || count == 0) {
+		printf("pcie: power: OL CPR: no PMU parameters\n");
+		return EINVAL;
+	}
+	for (unsigned int i = 0; i < count; i++) {
+		char pin[33];
+		int rail = -1;
+
+		memcpy(pin, p[i].pin_name, 32);
+		pin[32] = 0;
+		if (pin[0] == 0 || (!p[i].wake_valid && !p[i].sleep_valid))
+			continue;
+		for (unsigned int k = 0; k < sizeof(ol_cpr_pin_map) / sizeof(ol_cpr_pin_map[0]); k++) {
+			if (strcmp(pin, ol_cpr_pin_map[k].pin) == 0) {
+				for (unsigned int r = 0; r < 4; r++)
+					if (strcmp(ol_cpr_pin_map[k].rail, votes[r].rail) == 0)
+						rail = (int)r;
+				break;
+			}
+		}
+		if (rail < 0) {
+			printf("pcie: power: OL CPR pin \"%s\" has no rail mapping (wake %u/%u sleep %u/%u)\n",
+			    pin, p[i].wake_valid, p[i].wake, p[i].sleep_valid, p[i].sleep);
+			unknown++;
+			continue;
+		}
+		mapped++;
+		if (p[i].wake_valid) {
+			unsigned int v;
+
+			if (!ol_cpr_adjust(p[i].wake, 30, &v)) {
+				printf("pcie: power: OL CPR pin \"%s\" invalid wake voltage %u\n", pin, p[i].wake);
+				return EINVAL;
+			}
+			if (v > votes[rail].wake)
+				votes[rail].wake = v;
+			votes[rail].wake_valid = true;
+		}
+		if (p[i].sleep_valid) {
+			unsigned int v;
+
+			if (!ol_cpr_adjust(p[i].sleep, 10, &v)) {
+				printf("pcie: power: OL CPR pin \"%s\" invalid sleep voltage %u\n", pin, p[i].sleep);
+				return EINVAL;
+			}
+			if (v > votes[rail].sleep)
+				votes[rail].sleep = v;
+			votes[rail].sleep_valid = true;
+		}
+	}
+	if (!mapped) {
+		printf("pcie: power: OL CPR: %u PMU parameters, none mapped\n", count);
+		return ENODATA;
+	}
+	for (unsigned int r = 0; r < 4; r++) {
+		printf("pcie: power: OL CPR rail %s (%s): upval %u/%u dwnval %u/%u\n", votes[r].rail, votes[r].ss,
+		    votes[r].wake_valid, votes[r].wake, votes[r].sleep_valid, votes[r].sleep);
+		if (votes[r].wake_valid && votes[r].wake != 0)
+			(void)snprintf(messages[nm++], QMP_MESSAGE, "{class: wlan_pdc, ss: %s, res: %s.v, upval: %u}",
+			    votes[r].ss, votes[r].rail, votes[r].wake);
+		if (votes[r].sleep_valid && votes[r].sleep != 0)
+			(void)snprintf(messages[nm++], QMP_MESSAGE, "{class: wlan_pdc, ss: %s, res: %s.v, dwnval: %u}",
+			    votes[r].ss, votes[r].rail, votes[r].sleep);
+	}
+	box = aop_open();
+	if (box == 0) {
+		printf("pcie: power: OL CPR: no AOP mailbox\n");
+		return ENODEV;
+	}
+	for (unsigned int m = 0; m < nm; m++) {
+		uint32_t words[QMP_MESSAGE / 4] = { 0 };
+
+		strlcpy((char *)words, messages[m], sizeof(words));
+		if (rd(aoss + box) != 0) {
+			printf("pcie: power: our mailbox still holds %u bytes; \"%s\" not sent\n", rd(aoss + box), messages[m]);
+			break;
+		}
+		for (unsigned int i = 0; i < QMP_MESSAGE / 4; i++)
+			wr(aoss + box + 4 + 4 * i, words[i]);
+		wr(aoss + box, QMP_MESSAGE);
+		(void)rd(aoss + box);
+		aop_ring();
+		if (!poll(aoss + box, ~0u, 0, 100, 1000000, "AOP's taking of an OL CPR message")) {
+			printf("pcie: power: AOP did not take \"%s\"\n", messages[m]);
+			break;
+		}
+		sent++;
+	}
+	printf("pcie: power: AOP took %u of %u OL CPR voltage messages (%u PMU params, %u mapped, %u unmapped)\n",
+	    sent, nm, count, mapped, unknown);
+	return sent == nm ? 0 : EIO;
+}
+
+void
+mhi_pcie_power_down(void)
+{
+	unsigned count = supply_count;
+
+	printf("pcie: power: WLAN_EN low and PERST low (the card's power cycle)\n");
+	wr(PIN_IO(PIN_WLAN_EN), 0);
+	wr(PIN_CTL(PIN_WLAN_EN), CTL_OUT_LOW_8MA);
+	wr(PIN_IO(PIN_PERST), 0);
+	wr(PIN_CTL(PIN_PERST), CTL_OUT_LOW_2MA);
+	if (!supply_found_valid) {
+		printf("pcie: power: no supply votes were made, only the pins are low\n");
+	} else {
+		for (unsigned i = 0; i < count; i++) {
+			uint32_t address = supply_found[i] + VRM_ENABLE, data = 0;
+
+			if (!annibale_rpmh_tcs_send_fixed(2u, &address, &data, 1, false)) {
+				printf("pcie: power: the removal of the vote for %s was not confirmed\n", supplies[i].name);
+			} else {
+				printf("pcie: power: %s off\n", supplies[i].name);
+			}
+		}
+		{
+			uint32_t address = xo_found + VRM_CLOCK_ENABLE, data = 0;
+
+			if (!annibale_rpmh_tcs_send_fixed(2u, &address, &data, 1, false)) {
+				printf("pcie: power: the removal of the vote for %s was not confirmed\n", XO_NAME);
+			} else {
+				printf("pcie: power: %s off\n", XO_NAME);
+			}
+		}
+	}
+	delay_for_interval(100, NSEC_PER_MSEC);
+	printf("pcie: power: the card is off; %u rails were turned off\n", supply_found_valid ? count : 0u);
 }

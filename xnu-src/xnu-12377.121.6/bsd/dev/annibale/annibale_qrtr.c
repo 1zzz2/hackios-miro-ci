@@ -878,3 +878,11 @@ annibale_qrtr_counts(struct annibale_qrtr_counts *counts)
 	}
 	lck_mtx_unlock(&qrtr_lock);
 }
+
+/* mhi_pcie_fw.c turns this on with ipcr_trace=1. This tree's QRTR has no datagram trace, so
+ * it only says so; the messages themselves are not printed. */
+void
+annibale_qrtr_trace(bool on)
+{
+	printf("qrtr: datagram trace %s (not implemented in this tree)\n", on ? "on" : "off");
+}

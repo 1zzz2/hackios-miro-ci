@@ -20,6 +20,8 @@ int mhi_boot_open(MhiBoot *m, const MhiIo *io)
 }
 
 uint32_t mhi_boot_ee(MhiBoot *m) {return m->ee = rd(m, m->bhi + MHI_BHI_EXECENV);}
+/* miro 2026-12-09: whole-image BHI mode; 0 by default (mhi_boot_open clears the struct). */
+void mhi_boot_set_whole(MhiBoot *m, uint32_t on) {m->whole = on ? 1u : 0u;}
 uint32_t mhi_boot_state(MhiBoot *m) {return m->state = (rd(m, MHI_STATUS) >> MHI_STATE_SHIFT) & 0xffu;}
 
 static uint32_t fail(MhiBoot *m, uint32_t error)
@@ -104,6 +106,7 @@ uint32_t mhi_boot_step(MhiBoot *m)
         return m->phase;
     case MhiWaitSbl:
         if (ee == MhiEeAmss || ee == MhiEeWfw) {m->phase = MhiDone; return m->phase;}  /* the device had the full image already */
+        if (m->whole) {m->phase = MhiWaitMission; return m->phase;}  /* whole ELF went through BHI: PBL owns the rest, never ring BHIe */
         if (ee != MhiEeSbl) return m->phase;
         return start_image(m);
     case MhiImageLoading: {

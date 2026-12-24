@@ -110,6 +110,21 @@ bsd/dev/unix_startup.c			standard
 bsd/dev/monotonic.c         optional config_cpu_counters
 bsd/dev/annibale/annibale_bt_probe.c		standard
 bsd/dev/annibale/annibale_input.c		standard
+bsd/dev/annibale/annibale_loader_net.c		standard
+bsd/dev/pk/pk.c		standard
+bsd/dev/pk/annibale_pk_platform.c		standard
+bsd/dev/pk/PeachCe.c		standard
+bsd/dev/pk/PeachHtc.c		standard
+bsd/dev/pk/PeachHtt.c		standard
+bsd/dev/pk/PeachMhiFirmware.c		standard
+bsd/dev/pk/PeachMhiHost.c		standard
+bsd/dev/pk/PeachRsn.c		standard
+bsd/dev/pk/PeachRx.c		standard
+bsd/dev/pk/PeachSrng.c		standard
+bsd/dev/pk/PeachStation.c		standard
+bsd/dev/pk/PeachTx.c		standard
+bsd/dev/pk/PeachWlfw.c		standard
+bsd/dev/pk/PeachWmi.c		standard
 bsd/dev/annibale/annibale_threads.c	standard
 bsd/dev/annibale/annibale_virtio_input.c	standard
 bsd/dev/annibale/annibale_goodix.c	standard

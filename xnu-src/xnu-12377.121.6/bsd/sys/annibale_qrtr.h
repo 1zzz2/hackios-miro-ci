@@ -64,4 +64,6 @@ struct annibale_qrtr_counts {
 };
 void annibale_qrtr_counts(struct annibale_qrtr_counts *counts);
 
+void annibale_qrtr_trace(bool on);       /* ipcr_trace=1: datagram trace (annibale_qrtr.c) */
+
 #endif /* _SYS_ANNIBALE_QRTR_H_ */
