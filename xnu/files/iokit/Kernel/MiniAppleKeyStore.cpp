@@ -56,7 +56,9 @@ enum {
 #define kAKSLockStateDisabled   3
 
 static uint64_t gAKSLogged[4];          /* selectors already reported */
-static bool     gAKSNotifyState;
+/* No passcode and no lock screen here, so the device is unlocked from boot and the
+ * first-unlock notification is a fact from the start; nothing on this port posts it. */
+static bool     gAKSNotifyState = true;
 
 /* Append SEQUENCE { UTF8String key, INTEGER value } for a value below 128; returns the new length. */
 static size_t
@@ -256,6 +258,11 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 
 	case kAKSNotifyStateSet:
 		gAKSNotifyState = true;
+		return kIOReturnSuccess;
+
+	case 0x6b:	/* iOS 26's keybagd asks this where 16.5 asked kAKSNotifyStateIsSet */
+		out[0] = gAKSNotifyState;
+		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
 
 	case kAKSWrapKey: {

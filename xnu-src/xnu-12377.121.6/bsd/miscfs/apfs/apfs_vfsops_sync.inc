@@ -51,6 +51,10 @@ apfs_container_space(struct apfs_mount *am, uint64_t *total_bytes, uint64_t *ava
 			*avail_bytes = 0;
 		}
 	}
+	/* (temporary) what "About" is being told: iOS shows an available capacity of 0. */
+	printf("apfs: space for \"%s\": total %llu bytes, available %llu bytes (%s)\n", am->am_vol.name,
+	    (unsigned long long)*total_bytes, (unsigned long long)*avail_bytes,
+	    data != NULL ? "from the data volume" : "no data volume");
 }
 
 static void
