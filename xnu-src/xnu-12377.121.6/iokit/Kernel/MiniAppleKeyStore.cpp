@@ -271,6 +271,41 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		return kIOReturnSuccess;
 	}
 
+	case 0x44: {	/* aks_copy_volume_cookie: the keybag cookie keybagd stores in the volume payload */
+		/*
+		 * run52 logged the shape: scalars 1 in (the volume id), structure 24 in, 34 out.
+		 * The caller copies the answer into a malloc'd buffer and hands it to keybagd, which
+		 * only stores it in the APFS volume payload (selector 0xa set) and gives it back to
+		 * 0x41. The bytes are opaque to everybody on this side of the fence, so a fixed
+		 * 34-byte cookie is enough; the payload get/set keeps it consistent within the boot.
+		 */
+		static const uint8_t cookie[34] = {
+			0x6d, 0x69, 0x72, 0x6f, 0x2d, 0x76, 0x6f, 0x6c, 0x75, 0x6d, 0x65, 0x2d,
+			0x63, 0x6f, 0x6f, 0x6b, 0x69, 0x65, 0x2d, 0x30, 0x31, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+		};
+		const uint8_t * in = (const uint8_t *) args->structureInput;
+
+		IOLog("MiniAppleKeyStore: selector 0x44 (volume cookie): scalars %u in (0x%llx), structure %u in, %u out\n",
+		    args->scalarInputCount,
+		    args->scalarInputCount > 0 ? (unsigned long long) args->scalarInput[0] : 0ULL,
+		    args->structureInputSize, args->structureOutputSize);
+		if (in != NULL && args->structureInputSize >= 24) {
+			IOLog("MiniAppleKeyStore: 0x44 input: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+			    in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7], in[8], in[9], in[10],
+			    in[11], in[12], in[13], in[14], in[15], in[16], in[17], in[18], in[19], in[20],
+			    in[21], in[22], in[23]);
+		}
+		if (args->structureOutput == NULL || args->structureOutputSize < sizeof(cookie)) {
+			IOLog("MiniAppleKeyStore: 0x44: no room for a %u-byte cookie (%u bytes out)\n",
+			    (unsigned) sizeof(cookie), args->structureOutputSize);
+			return kIOReturnNoSpace;
+		}
+		memcpy(args->structureOutput, cookie, sizeof(cookie));
+		args->structureOutputSize = (uint32_t) sizeof(cookie);
+		return kIOReturnSuccess;
+	}
+
 	case kAKSWrapKey: {
 		uint8_t wrapped[8 + 64];
 		size_t length = args->structureInputSize;
