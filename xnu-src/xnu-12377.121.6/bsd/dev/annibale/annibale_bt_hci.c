@@ -507,6 +507,9 @@ nvm_edits(const uint8_t *data, uint32_t size, struct edit *edit, unsigned *count
  * whether each piece is answered (download mode 0) or none is (1, 3: the chip sends at most a vendor event at the
  * end); the NVM's pieces are always answered.
  */
+/* declared here: download() below drops the events each unanswered piece brings */
+static void discard_rx(void);
+
 static bool
 download(const char *name, bool nvm)
 {
@@ -548,6 +551,7 @@ download(const char *name, bool nvm)
 			}
 		}
 		if (!answer) {
+			discard_rx();
 			if (!hci_send(OP_EDL, cmd, 2 + piece)) {
 				bt_say("bt: stop: %s: piece %u (offset %u) not sent\n", name, pieces, sent);
 				return false;
@@ -587,6 +591,20 @@ download(const char *name, bool nvm)
 	}
 	bt_say("bt: %s: taken, %u pieces\n", name, pieces);
 	return true;
+}
+
+/* The chip answers each rampatch piece with an event nobody reads in unanswered mode: drop them
+ * so rx_buf and the GENI RX FIFO stay empty and the chip keeps CTS released (annibale_bt_uart.c). */
+static void
+discard_rx(void)
+{
+	uint32_t have = 0;
+
+	(void)annibale_bt_uart_poll();
+	(void)annibale_bt_uart_rx(&have);
+	if (have != 0) {
+		annibale_bt_uart_take(have);
+	}
 }
 
 /* btqca.c qca_get_nvm_name_by_board, plus the 4-digit form some files of the partition use (hmtnv20.b0202) */
