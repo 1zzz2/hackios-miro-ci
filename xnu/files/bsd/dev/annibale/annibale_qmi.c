@@ -694,6 +694,17 @@ qmi_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 	type = header[0];
 	id = (uint16_t)(header[1] | header[2] << 8);
 	message = (uint16_t)(header[3] | header[4] << 8);
+	{
+		extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int arg_length);
+		uint32_t rxon = 0;
+
+		if (PE_parse_boot_argn("wifi_qmihex", &rxon, sizeof(rxon)) && rxon != 0) {
+			extern uint64_t lx_os_nanoseconds(void);
+
+			printf("qmiind type %u msg %#x len %zu t %llu ms\n", type, (unsigned)message,
+			    length, (unsigned long long)(lx_os_nanoseconds() / 1000000ULL));
+		}
+	}
 	if (type == QMI_RESPONSE) {
 		os_lock(&s->lock);
 		found = find_transaction(s, NULL, id);
@@ -908,6 +919,64 @@ qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi_tx
 	if (length < 0) {
 		os_free(buffer, size);
 		return length;
+	}
+	{
+		extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int arg_length);
+		uint32_t hexon = 0;
+
+		if (PE_parse_boot_argn("wifi_qmihex", &hexon, sizeof(hexon)) && hexon != 0) {
+			uint8_t *b = buffer;
+			int i, n = length < 256 ? length : 256;
+			uint32_t sum = 0, i2;
+
+			for (i2 = 0; i2 < (uint32_t)length; i2++)
+				sum = sum * 31 + b[i2];
+			printf("qmihex msg %#x len %d sum32 %#x first16:", (unsigned)msg_id, (int)length, sum);
+			for (i = 0; i < (length < 16 ? length : 16); i++)
+				printf(" %02x", b[i]);
+			printf(" last16:");
+			for (i = (length > 16 ? length - 16 : 0); i < length; i++)
+				printf(" %02x", b[i]);
+			printf("\n");
+			/* the messages with a data TLV (board/regdb 0x25, qdss 0x44): data length and sum */
+			{
+				int p = 7;
+
+				while (p + 3 <= length) {
+					uint32_t tag = b[p];
+					uint32_t ln = (uint32_t)b[p + 1] | ((uint32_t)b[p + 2] << 8);
+					int v = p + 3;
+
+					if (ln == 0 || v + (int)ln > length)
+						break;
+					if (ln <= 4) {
+						uint32_t val = 0;
+
+						for (i = 0; i < (int)ln; i++)
+							val |= (uint32_t)b[v + i] << (8 * i);
+						printf("qmihex tlv msg %#x 0x%x=%u\n", (unsigned)msg_id, tag, val);
+					} else if ((tag == 0x12 || tag == 0x13) && ln >= 3) {
+						uint32_t dl = (uint32_t)b[v] | ((uint32_t)b[v + 1] << 8);
+
+						if (dl + 2 == ln) {
+							uint32_t dsum = 0, k;
+
+							for (k = 0; k < dl; k++)
+								dsum = dsum * 31 + b[v + 2 + k];
+							printf("qmihex data msg %#x tag 0x%x dlen %u sum32 %#x first16:",
+							    (unsigned)msg_id, tag, dl, dsum);
+							for (k = 0; k < (dl < 16 ? dl : 16); k++)
+								printf(" %02x", b[v + 2 + k]);
+							printf(" last16:");
+							for (k = (dl > 16 ? dl - 16 : 0); k < dl; k++)
+								printf(" %02x", b[v + 2 + k]);
+							printf("\n");
+						}
+					}
+					p = v + (int)ln;
+				}
+			}
+		}
 	}
 	error = s->transport->send(s->port, node, port, buffer, (size_t)length);
 	os_free(buffer, size);

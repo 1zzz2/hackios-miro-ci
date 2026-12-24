@@ -54,13 +54,10 @@ void annibale_net_input(const uint8_t *frame, size_t length);
 /* Frames can pass now / can no longer pass. */
 void annibale_net_link_state(bool up);
 
+void annibale_loader_net_init(void);     /* boot-arg net_loader=1: en0 over the boot loader's USB channel (annibale_loader_net.c) */
 void annibale_net_init(void);            /* the links there are: each looks for its hardware (or its boot-arg) */
 /* an Apple80211 request (SIOCGA80211, SIOCSA80211) for the interface of a radio: annibale_apple80211.c */
-errno_t annibale_apple80211_ioctl(u_long command, void *data, bool awdl);
-errno_t annibale_awdl_services(user_addr_t data, unsigned length);
-errno_t annibale_awdl_presence(user_addr_t data, unsigned length);
-bool AnnibaleAWDLRequested(void);
-unsigned AnnibaleAWDLRole(void);
+errno_t annibale_apple80211_ioctl(u_long command, void *data);
 void annibale_virtio_net_init(void);     /* boot-arg virtio_net=1: QEMU's virtio network device */
 #endif /* KERNEL */
 
