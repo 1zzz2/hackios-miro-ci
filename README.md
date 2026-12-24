@@ -28,6 +28,10 @@
 6. `NO_WIFI=1 xnu26/build-macos.sh`（第一轮先不带 ath12k）
 7. 上传 `mach.*` 与 `logs/*.log` 为 artifact
 
+## 现状
+
+miro 本地内核目前已能进入 iOS 桌面（SpringBoard）：见 [docs/miro-status.md](docs/miro-status.md)。
+
 ## 许可
 
 - XNU 源码与衍生作品：Apple Public Source License 2.0（见各文件头与 `LICENSE`）。
