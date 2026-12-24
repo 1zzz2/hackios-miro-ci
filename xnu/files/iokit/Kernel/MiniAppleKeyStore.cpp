@@ -265,6 +265,12 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
 
+	case 0x41: {	/* aks_set_keybag_for_volume_with_cookie: map the keybag onto the volume */
+		IOLog("MiniAppleKeyStore: selector 0x41 (keybag for a volume): scalars %u in, %u out, structure %u in\n",
+		    args->scalarInputCount, args->scalarOutputCount, args->structureInputSize);
+		return kIOReturnSuccess;
+	}
+
 	case kAKSWrapKey: {
 		uint8_t wrapped[8 + 64];
 		size_t length = args->structureInputSize;

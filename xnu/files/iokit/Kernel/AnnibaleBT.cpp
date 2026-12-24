@@ -9,7 +9,9 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
@@ -49,6 +51,143 @@ class AppleAPFSContainer : public IOService
 };
 
 OSDefineMetaClassAndStructors(AppleAPFSContainer, IOService);
+
+/*
+ * The APFS framework reaches a volume's stored payload (the keybag cookie) through a user
+ * client on its AppleAPFSContainer: selector 0xa. The caller is keybagd's KBMapVolume.
+ *
+ *   in  (12 bytes): uint32_t volume; uint32_t zero; uint32_t op (1 = get, 2 = set)
+ *   out on get:     uint32_t length; uint8_t data[length]  (at most 2048)
+ *   in  on set:     the same 12 bytes, then length data bytes
+ * A get with nothing stored answers 49154 (0xc002), the "no cookie in this volume" code
+ * KBMapVolume tests for before it calls AKS for a new cookie and stores it here.
+ * The payload lives in memory for now: it only has to survive one boot's keybag flow.
+ */
+static uint8_t  apfs_volume_payload[8][2048];
+static uint32_t apfs_volume_payload_size[8];
+
+class AppleAPFSContainerUserClient : public IOUserClient
+{
+	OSDeclareDefaultStructors(AppleAPFSContainerUserClient);
+
+public:
+	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
+	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleAPFSContainerUserClient, IOUserClient);
+
+IOReturn
+AppleAPFSContainerUserClient::clientClose(void)
+{
+	if (!isInactive()) {
+		terminate();
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleAPFSContainerUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
+    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
+{
+	(void)dispatch; (void)target; (void)reference;
+
+	if (selector == 0x09) {
+		/*
+		 * The volume's role, as APFSVolumeRole and APFSVolumeRoleFind ask for it: 8 bytes in
+		 * (the volume index, then a zero) and TWO bytes out -- the caller passes an output
+		 * size of 2 and compares the low half of the first word with the role it is looking
+		 * for (0x40 is "Data"). Asking for eight bytes here is what made this fail before.
+		 */
+		static const uint16_t role[3] = { 0x1, 0x40, 0x10 };   /* System, Data, Preboot */
+		const uint8_t * in9 = (const uint8_t *) args->structureInput;
+		uint32_t volume;
+		uint16_t out;
+
+		if (in9 == NULL || args->structureInputSize < 4) {
+			return kIOReturnBadArgument;
+		}
+		volume = (uint32_t) in9[0] | ((uint32_t) in9[1] << 8) |
+		    ((uint32_t) in9[2] << 16) | ((uint32_t) in9[3] << 24);
+		if (args->structureOutput == NULL || args->structureOutputSize < sizeof(out)) {
+			IOLog("AnnibaleAPFS: selector 0x9: no room for the role (%u bytes)\n",
+			    args->structureOutputSize);
+			return kIOReturnNoSpace;
+		}
+		out = volume < 3 ? role[volume] : 0;
+		memcpy(args->structureOutput, &out, sizeof(out));
+		args->structureOutputSize = (uint32_t) sizeof(out);
+		IOLog("AnnibaleAPFS: selector 0x9: volume %u role %#x\n", volume, out);
+		return kIOReturnSuccess;
+	}
+	if (selector != 0x0a) {
+		IOLog("AnnibaleAPFS: selector %#x not handled (scalars %u/%u, struct %u/%u)\n", selector,
+		    args->scalarInputCount, args->scalarOutputCount, args->structureInputSize,
+		    args->structureOutputSize);
+		return kIOReturnUnsupported;
+	}
+	const uint8_t * in = (const uint8_t *) args->structureInput;
+	uint32_t inlen = args->structureInputSize;
+
+	if (in == NULL || inlen < 12) {
+		IOLog("AnnibaleAPFS: selector 0xa short input %u\n", inlen);
+		return kIOReturnBadArgument;
+	}
+	/* What the framework really puts there, once, so the layout above can be checked. */
+	IOLog("AnnibaleAPFS: selector 0xa in %u out %u bytes: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+	    inlen, args->structureOutputSize, in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7],
+	    in[8], in[9], in[10], in[11]);
+
+	uint32_t volume = (uint32_t) in[0] | ((uint32_t) in[1] << 8) | ((uint32_t) in[2] << 16) | ((uint32_t) in[3] << 24);
+	/* The operation is the high half of the second word (bytes 6..7); the third word is the
+	 * buffer size. A caller that packs the whole word is taken too. */
+	uint32_t op = (uint32_t) in[6] | ((uint32_t) in[7] << 8);
+
+	if (op == 0) {
+		op = (uint32_t) in[4] | ((uint32_t) in[5] << 8) | ((uint32_t) in[6] << 16) | ((uint32_t) in[7] << 24);
+	}
+
+	if (volume >= 8) {
+		IOLog("AnnibaleAPFS: volume %u out of range\n", volume);
+		return kIOReturnBadArgument;
+	}
+	if (op == 1) {
+		uint32_t size = apfs_volume_payload_size[volume];
+
+		if (size == 0) {
+			IOLog("AnnibaleAPFS: volume %u has no payload: saying so (49154)\n", volume);
+			return (IOReturn) 49154;
+		}
+		if (args->structureOutput == NULL || args->structureOutputSize < size + 4) {
+			return kIOReturnNoSpace;
+		}
+		uint8_t * out = (uint8_t *) args->structureOutput;
+		out[0] = (uint8_t) size;
+		out[1] = (uint8_t)(size >> 8);
+		out[2] = (uint8_t)(size >> 16);
+		out[3] = (uint8_t)(size >> 24);
+		memcpy(out + 4, apfs_volume_payload[volume], size);
+		args->structureOutputSize = size + 4;
+		IOLog("AnnibaleAPFS: volume %u payload %u bytes returned\n", volume, size);
+		return kIOReturnSuccess;
+	}
+	if (op == 2) {
+		uint32_t size = inlen - 12;
+
+		if (size > sizeof(apfs_volume_payload[0])) {
+			return kIOReturnBadArgument;
+		}
+		if (size != 0) {
+			memcpy(apfs_volume_payload[volume], in + 12, size);
+		}
+		apfs_volume_payload_size[volume] = size;
+		IOLog("AnnibaleAPFS: volume %u payload %u bytes stored\n", volume, size);
+		return kIOReturnSuccess;
+	}
+	IOLog("AnnibaleAPFS: volume %u unknown operation %u\n", volume, op);
+	return kIOReturnUnsupported;
+}
 
 class AppleAPFSVolume : public IOMedia
 {
@@ -202,7 +341,8 @@ AnnibaleBTSetPowerState(bool on)
 
 static AppleAPFSVolume *
 publish_volume(AppleAPFSContainer * container, const char * bsdname, const char * volname,
-    const char * role, uint32_t roleMask, const char * uuid, uint64_t sz, bool writable)
+    const char * role, uint32_t roleMask, const char * location, const char * uuid, uint64_t sz,
+    bool writable)
 {
 	AppleAPFSVolume * vol = OSTypeAlloc(AppleAPFSVolume);
 	OSString * s;
@@ -257,6 +397,12 @@ publish_volume(AppleAPFSContainer * container, const char * bsdname, const char 
 		vol->setProperty("APFSRole", n);
 		n->release();
 	}
+	/* APFSVolumeRole reads this one first, as a 16-bit number, and only falls back to asking
+	 * the container through selector 9 when it is missing. */
+	if ((n = OSNumber::withNumber((uint64_t)roleMask, 16)) != NULL) {
+		vol->setProperty("RoleValue", n);
+		n->release();
+	}
 	if ((s = OSString::withCString("apfs-2236.101.1")) != NULL) {
 		vol->setProperty("Formatted By", s);
 		s->release();
@@ -267,6 +413,10 @@ publish_volume(AppleAPFSContainer * container, const char * bsdname, const char 
 	vol->setProperty("IOBuiltin", true);
 	vol->setProperty("Leaf", true);
 	vol->setProperty("Open", true);
+
+	/* APFSVolumeRoleFind reads the location in the IOService plane and subtracts one to get the
+	 * volume index it then hands to selector 9, so the volumes are numbered 1..3 here. */
+	vol->setLocation(location);
 
 	if (bt_publish(vol, container, bsdname) != NULL) {
 		IOLog("AnnibaleDisk: published volume '%s' (%s, Role %s)\n", bsdname, volname, role);
@@ -400,16 +550,17 @@ AnnibaleDiskStart(uint64_t size_bytes)
 		container->setProperty("Leaf", false);
 		container->setProperty("Fusion", false);
 		container->setProperty("Encrypted", false);
+		container->setProperty(kIOUserClientClassKey, "AppleAPFSContainerUserClient");
 
 		if (bt_publish(container, parent, "AppleAPFSContainer") != NULL) {
 			IOLog("AnnibaleDisk: published AppleAPFSContainer 'disk1'\n");
 
 			/* 4. Volumes: System, Data, Preboot */
-			publish_volume(container, "disk1s1", "System", "System", 0x1,
+			publish_volume(container, "disk1s1", "System", "System", 0x1, "1",
 			    "494F5332-3653-5953-5445-4D564F4C0001", sz, false);
-			publish_volume(container, "disk1s2", "Data", "Data", 0x40,
+			publish_volume(container, "disk1s2", "Data", "Data", 0x40, "2",
 			    "494F5332-3644-4154-4156-4F4C554D4502", sz, true);
-			publish_volume(container, "disk1s3", "Preboot", "Preboot", 0x10,
+			publish_volume(container, "disk1s3", "Preboot", "Preboot", 0x10, "3",
 			    "494F5332-3650-5245-424F-4F54564F4C03", sz, true);
 		}
 	}
