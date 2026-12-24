@@ -7,7 +7,11 @@ on:
 
 jobs:
   kernel:
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 350
     env:
       # The K80 snapshot's headers predate the upstream wifi/lx AWDL changes; skip ath12k for now.
@@ -15,9 +19,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select Xcode 26.5
+      - name: Select the newest Xcode on this runner
         run: |
-          sudo xcode-select -s /Applications/Xcode_26.5.app
+          XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          echo "using $XCODE"
+          [ -n "$XCODE" ] || { echo "no Xcode on this runner"; exit 1; }
+          sudo xcode-select -s "$XCODE"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
 
@@ -67,7 +74,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: miro-kernel-artifacts
+          name: miro-kernel-artifacts-${{ matrix.os }}
           path: |
             xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.*
             xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/kernel*
