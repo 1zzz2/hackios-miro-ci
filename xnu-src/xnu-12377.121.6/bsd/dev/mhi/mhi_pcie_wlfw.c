@@ -676,3 +676,16 @@ mhi_pcie_wlfw(void)
 }
 
 #endif
+
+/*
+ * The author's mhi_pcie_fw.c lists the firmware's own memory segments for its pcie_rddm=5 dump
+ * (the card's trace sinks are not in the RDDM directory). This tree's WLFW is the K90 one and
+ * keeps no such list, so there are none to hand over; pcie_rddm=4 still dumps the RDDM buffer.
+ */
+unsigned
+mhi_pcie_fw_segments(struct mhi_fw_segment *out, unsigned max)
+{
+	(void)out;
+	(void)max;
+	return 0;
+}
