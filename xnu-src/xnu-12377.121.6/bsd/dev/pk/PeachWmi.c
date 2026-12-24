@@ -330,6 +330,7 @@ static void management_event(PeachWmi *w, const unsigned char *p, size_t n)
             if ((fc & 0x4400) || (u16(frame + 22) & 15) ||
                 bytes < (response ? 30u : 26u) || bytes > PEACH_WMI_MGMT_BYTES ||
                 (response && memcmp(frame + 4, w->mac, 6))) return;
+            report(w, "WMI RX mgmt frame subtype/bytes", subtype, bytes); /* (debug 12-24) */
             if (w->mgmt_count == PEACH_WMI_MGMT_FRAMES) { w->mgmt_dropped++; return; }
             PeachWmiMgmt *m = &w->mgmt[(w->mgmt_head + w->mgmt_count) % PEACH_WMI_MGMT_FRAMES];
             m->bytes = bytes; m->frequency = frequency; m->rssi = (int32_t)u32(p + 48);
@@ -1337,7 +1338,12 @@ int peach_wmi_mgmt_tx(PeachWmi *w, const void *packet, size_t bytes)
     /* Native non-MLO management TX ends at tx_send_params. */
     w->mgmt_done = 0; w->mgmt_status = 0xffffffffu;
     WTRY(w, send_command(w, 0x7008, (size_t)(p - w->command))); w->mgmt_in_flight = 1;
-    WTRY(w, wait_flag(w, &w->mgmt_done));
+    {
+        /* (debug 12-24) run53 timed out after the TX; say whether the completion came and its status */
+        int werr = wait_flag(w, &w->mgmt_done);
+        report(w, "WMI mgmt tx id/done-status", w->mgmt_id, werr ? (uint32_t)werr : w->mgmt_status);
+        if (werr) return werr;
+    }
     return w->mgmt_status ? PeachMhiDeviceError : 0;
 }
 int peach_wmi_mgmt_rx(PeachWmi *w, PeachWmiMgmt *out)

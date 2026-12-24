@@ -125,3 +125,28 @@ grep -a 'apfs: space for' "$F" | sort | uniq -c | sort -rn | head
 - 本轮 keybag 补丁刚提交；此前磁盘上那份 CI 内核（12:55）**不含**这些补丁，也不含已提交的容量诊断，
   不能用来验证 keybag。要用 CI 版需再跑一次 workflow 并上机确认。
 - 本地这一版只用于快速迭代验证，正式版仍以 CI 为准。
+
+## Wi-Fi 连网（12-24 晚，run53–run56）：卡在 Auth 帧 NO_ACK
+
+run53 之后，开放的手机热点（SSID `iQOO Neo9`，iQOO 手机开的热点）点加入时请求真的进了驱动：
+
+```
+nw: pk: iOS asks to join iQOO Neo9 (open)
+nw: pk: selected 2e:2f:ff:34:1c:7a at 2412 MHz, -31 dBm
+nw: pk: WMI vdev start status/pdev 0 0x1
+nw: pk: WMI mgmt tx id/done-status 0x4 0x3
+...
+nw: pk: association: -3 (station phase 6, on-air status 0, ...)
+nw: pk: connection failed -3 ...
+```
+
+- `-3` = `PeachMhiTimeout`，到失败正好 3.04 s = `authenticate()` 三次 1 s 等 Auth Response；
+- run54 加了诊断（`PeachWmi.c`：mgmt TX 的完成状态、收到的 auth/assoc 帧），看到每次 join 发 3 个 Auth 帧，
+  **完成状态全是 3 = `WMI_MGMT_TX_COMP_TYPE_COMPLETE_NO_ACK`**（0 OK / 1 DISCARD / 2 INSPECT / 3 NO_ACK）。
+  即：帧由固件发出去了，但 AP 一个空口 ACK 都没回，之后当然等不到 Auth Response。
+- 用 cmdline 关掉 HE（`nw_pk_he=0`，run55）和再关 HT（`nw_pk_ht=0`，run56）结果都一样 NO_ACK。
+- 所以开放网络也连不上，卡在驱动的 802.11 认证发送/空口这一层，**不是钥匙串**；
+  带密码的网络另外还卡在 keychain（`systembag.kb` 没建出来，AKS 0x41 是空壳）。
+
+复现：`run53`–`run56` 日志在 `/mnt/d/hackios/out/run5{3,4,5,6}/`，诊断补丁见 `xnu/files/bsd/dev/pk/PeachWmi.c`
+（`report(w, "WMI mgmt tx id/done-status", ...)` 与 `"WMI RX mgmt frame subtype/bytes"`）。
