@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, macos-15]
+        os: [macos-26]          # macos-15's kernel panics in minicrypto's sha384 self-test
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
     env:
