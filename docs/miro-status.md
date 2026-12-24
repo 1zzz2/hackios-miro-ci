@@ -8,6 +8,8 @@
 - 启动：`mirowdt=0`（看门狗不再把内核踢回 loader）
 - 运行记录：`/mnt/d/hackios/out/run52/live1.txt`（14,386 行）
 
+- 产物文件：[artifacts/run52/](../artifacts/run52/)（内核、镜像、日志、SHA256SUMS），脚本：[docs/scripts/](scripts/)
+
 ## 一句话
 
 能起完整 SpringBoard 桌面：GPU/Metal、显示、触摸、电池、实体按键、音频、相机、APFS 系统卷+数据卷、Wi-Fi 射频与扫描都工作。
